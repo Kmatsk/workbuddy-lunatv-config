@@ -18,7 +18,7 @@ LUNA = os.environ.get("LUNA_BASE", "http://192.168.3.100:3030")
 SELF = os.environ.get("SELF_BASE", "http://192.168.3.100:3032")
 LISTEN_PORT = int(os.environ.get("GUARD_PORT", "3032"))
 CONFIG_PATH = os.environ.get("GUARD_CONFIG", "/app/config.json")
-ADMIN_VER = "v2.18"
+ADMIN_VER = "v2.22"
 START_TS = time.time()
 try:
     SELF_HOST = (urllib.parse.urlsplit(SELF).hostname or "").strip()
@@ -49,8 +49,8 @@ _f = {"cats": list(DEFAULT_CATS), "titles": list(DEFAULT_TITLES),
       "cats_on": True, "titles_on": True, "filter_on": True,
       # 严格模式：片名 / 分类名 / 影片标签(vod_class) 三处任一命中屏蔽词即剔除
       "strict": True,
-      # 屏蔽词 × 采集源自动同步：源里出现过的成人分类名自动补进分类词库
-      "word_sync_on": True, "word_sync_skip": [], "auto_words": [], "word_sync_last": 0.0,
+      # 词库自动同步：两个实例共用一个分类/标题词库
+      "word_sync_on": True, "word_sync_last": 0.0,
       "search_all": True, "search_limit": 0, "pinyin_on": True, "pinyin_aliases": [],
       "agg_on": True, "agg_browse": 8, "agg_search": 0, "agg_tvbox": False, "agg_tvsub": False,
       # TVBOX 下发模式：all=全部普通源 / agg=只下发聚合源 / agg_n=聚合源+前 N 个普通源
@@ -763,16 +763,15 @@ def apply_config(c):
     _f["filter_on"] = bool(c.get("filterEnabled", True))
     # 严格模式：片名 / 分类名 / 影片标签(vod_class) 任一命中屏蔽词就剔除
     _f["strict"] = bool(c.get("strictEnabled", True))
-    # 屏蔽词 × 采集源自动同步（auto_words 是自动补进来的词，skip 是用户手动删掉、不再自动补的词）
+    # 词库自动同步（word_sync）：3032 / 3035 共用一个分类词库 + 标题词库，
+    # 保存词库时自动推给另一个实例（见 save_config 尾部）
     _f["word_sync_on"] = bool(c.get("wordSyncEnabled", True))
-    _f["auto_words"] = [x for x in (c.get("autoBlockWords") or [])
-                        if isinstance(x, dict) and str(x.get("w") or "").strip()][-400:]
-    _f["word_sync_skip"] = [str(x).strip().lower() for x in (c.get("wordSyncSkip") or [])
-                            if str(x).strip()][-300:]
     try:
         _f["word_sync_last"] = float(c.get("wordSyncLast") or 0)
     except Exception:
         _f["word_sync_last"] = 0.0
+    # 生效的分类词库（保留 cats_all 这个名字：分类判定统一读它）
+    _f["cats_all"] = list(_f["cats"])
     # 3035 全分类实例：屏蔽总开关/分类/标题改由配置文件手动控制
     # （默认按 config-open.json，通常全关＝全部放行）。不再无条件强制关闭。
     # 注意：聚合树保留全部细分类的逻辑由 OPEN_MODE 独立控制，与此处开关无关。
@@ -918,9 +917,6 @@ def save_config(c):
         "filterEnabled": bool(pick("filterEnabled", True)),
         "strictEnabled": bool(pick("strictEnabled", True)),
         "wordSyncEnabled": bool(pick("wordSyncEnabled", True)),
-        "autoBlockWords": [x for x in (pick("autoBlockWords", []) or [])
-                           if isinstance(x, dict) and str(x.get("w") or "").strip()][-400:],
-        "wordSyncSkip": [str(x).strip() for x in pick("wordSyncSkip", []) or [] if str(x).strip()][-300:],
         "wordSyncLast": float(pick("wordSyncLast", 0) or 0),
         "searchAllSources": bool(pick("searchAllSources", True)),
         "searchLimit": max(0, min(50, int(pick("searchLimit", 0) or 0))),
@@ -980,7 +976,7 @@ def save_config(c):
     }
     # 记录改动前的屏蔽状态：分类树需要按新规则重建（见下方）
     _prev_flt = (bool(_f.get("filter_on", True)), bool(_f.get("cats_on", True)),
-                 list(_f.get("cats") or []))
+                 list(_f.get("cats_all") or _f.get("cats") or []))
     # 单文件 bind mount 不支持 rename，直接截断写入
     with open(CONFIG_PATH, "w", encoding="utf-8") as fp:
         json.dump(data, fp, ensure_ascii=False, indent=2)
@@ -1003,7 +999,7 @@ def save_config(c):
     # 屏蔽开关 / 分类词库变了：分类树还是按旧规则建的（3035 打开屏蔽后仍保留全量细分类），
     # 必须后台重建一次才真正生效，否则用户会以为「开了也没过滤」。
     _now_flt = (bool(_f.get("filter_on", True)), bool(_f.get("cats_on", True)),
-                list(_f.get("cats") or []))
+                list(_f.get("cats_all") or _f.get("cats") or []))
     if _prev_flt != _now_flt:
         try:
             threading.Thread(target=agg_build, kwargs={"force": True}, daemon=True).start()
@@ -1016,6 +1012,17 @@ def save_config(c):
             agg_src_prune()
         except Exception as e:
             print("[agg] 停用源刷新失败: %s" % str(e)[:60], flush=True)
+    # 词库变了：自动同步给同容器的另一个实例（_wsync=1 是对方推过来的，收到后不再回推）
+    if not c.get("_wsync") and _f.get("word_sync_on", True):
+        try:
+            _oc = [str(x).strip().lower() for x in (old.get("categories") or [])]
+            _ot = [str(x).strip().lower() for x in (old.get("titles") or [])]
+            _nc = [str(x).strip().lower() for x in (data.get("categories") or [])]
+            _nt = [str(x).strip().lower() for x in (data.get("titles") or [])]
+            if (_oc != _nc or _ot != _nt) and ("categories" in c or "titles" in c):
+                threading.Thread(target=ws_push, kwargs={"force": True}, daemon=True).start()
+        except Exception as e:
+            print("[wordsync] 自动同步失败: %s" % str(e)[:60], flush=True)
 
 
 def bad_cat(s):
@@ -1029,7 +1036,16 @@ def bad_cat(s):
     if not _f.get("cats_on", True):      # 开关关闭：分类原样放行
         return False
     low = s.lower()
-    return any(w in low for w in _f["cats"])
+    return any(w in low for w in _cat_words())
+
+
+def _cat_words():
+    """生效分类词库：用户词库 + 自动补词（cats_all 由 apply_config 合成）。
+    配置还没加载时退回用户词库，避免判定函数拿不到词。"""
+    w = _f.get("cats_all")
+    if w is None:
+        w = _f.get("cats") or []
+    return w
 
 
 def bad_cat_item(s):
@@ -1040,7 +1056,7 @@ def bad_cat_item(s):
     if not s or _f["placeholder"].match(s):
         return False
     low = s.lower()
-    return any(w in low for w in _f["cats"])
+    return any(w in low for w in _cat_words())
 
 
 def bad_title(s):
@@ -1066,7 +1082,7 @@ _dw_cache = {"key": None, "words": []}
 def _detail_words():
     """详情长文本用的词：标题词库 + 分类词库里的中文词。
     纯 ASCII 短词（av / r18）在英文长句里会误伤（have、brave），详情不参与。"""
-    key = (tuple(_f.get("titles") or []), tuple(_f.get("cats") or []))
+    key = (tuple(_f.get("titles") or []), tuple(_cat_words()))
     if _dw_cache["key"] == key:
         return _dw_cache["words"]
     out, seen = [], set()
@@ -1090,7 +1106,7 @@ def _word_hit(text, words=None):
     low = str(text or "").lower()
     if not low:
         return False
-    for w in (words if words is not None else (list(_f["cats"]) + list(_f["titles"]))):
+    for w in (words if words is not None else (list(_cat_words()) + list(_f["titles"]))):
         wl = str(w or "").strip().lower()
         if not wl:
             continue
@@ -3579,6 +3595,8 @@ API_INDEX = [
     ("POST", "/api/agg/collect", "采集调度操作 {action: run|clear|save|...}"),
     ("GET", "/api/search_stats", "搜索关键词统计"),
     ("POST", "/api/line/probe", "播放线路测速 {urls:[...]}：并发探测可用性/耗时/跳转，用于挑选优质线路"),
+    ("GET", "/api/wordsync", "屏蔽词自动同步状态：开关、自动补进的词、忽略名单、扫描日志"),
+    ("POST", "/api/wordsync", "屏蔽词自动同步操作 {action: on|off|scan|del|clear|restore|promote}"),
     ("GET", "/agg", "聚合采集源（苹果 CMS 标准接口，LunaTV / 飞牛影视 / TVBox 当普通源用）"),
     ("GET", "/cms/<key>", "单个片源的过滤中转（机顶盒实际请求的就是这个）"),
 ]
@@ -4784,6 +4802,152 @@ def _agg_sub_ok(name, grp):
     if _agg_filtering() and any(w.upper() in up for w in AGG_SUB_ADULT):
         return False
     return True
+
+
+# ---------------- 屏蔽词自动同步（word_sync）：两个实例共用一个词库 ----------------
+# 3032 与 3035 抓的是同一批采集源，词库不该各维护一份：
+#   · 任一端在管理页保存词库 → 自动把「分类词库 + 标题词库」推给同容器的另一个实例
+#     （推送带 _wsync 标记，对方收到后不再回推，不会来回死循环）
+#   · 也能手动「立即同步」（推）或「从对方拉取」（并集合并）
+#   · 状态里直接对比两端词库，能看出谁多了哪些词
+WS_TIMEOUT = 8
+_ws = {"running": False, "log": [], "lock": threading.Lock()}
+
+
+def ws_log(text):
+    with _ws["lock"]:
+        _ws["log"] = (_ws["log"] + [{"t": time.time(), "text": str(text)[:180]}])[-30:]
+    print("[wordsync] %s" % text, flush=True)
+
+
+def ws_peers():
+    return [x for x in sibling_ports() if x.get("url")]
+
+
+def ws_words():
+    """本端词库（原始大小写，便于回写）"""
+    return {"categories": [str(x).strip() for x in (_f.get("cats") or []) if str(x).strip()],
+            "titles": [str(x).strip() for x in (_f.get("titles") or []) if str(x).strip()]}
+
+
+def _ws_peer_cfg(p):
+    url = p["url"].rstrip("/") + "/api/config"
+    with urllib.request.urlopen(url, timeout=WS_TIMEOUT) as r:
+        d = json.loads(r.read().decode("utf-8", "ignore"))
+    return d.get("config") if isinstance(d.get("config"), dict) else d
+
+
+def ws_status():
+    mine = ws_words()
+    mcs = {x.lower() for x in mine["categories"]}
+    mts = {x.lower() for x in mine["titles"]}
+    peers = []
+    for p in ws_peers():
+        it = {"port": p["port"], "name": p.get("name"), "url": p.get("url"),
+              "ok": False, "cats": 0, "titles": 0,
+              "catOnlyPeer": [], "catOnlyMe": [], "titleOnlyPeer": [], "titleOnlyMe": []}
+        try:
+            c = _ws_peer_cfg(p)
+            pc = [str(x).strip() for x in (c.get("categories") or []) if str(x).strip()]
+            pt = [str(x).strip() for x in (c.get("titles") or []) if str(x).strip()]
+            it.update({"ok": True, "cats": len(pc), "titles": len(pt),
+                       "catOnlyPeer": sorted({x.lower() for x in pc} - mcs)[:40],
+                       "catOnlyMe": sorted(mcs - {x.lower() for x in pc})[:40],
+                       "titleOnlyPeer": sorted({x.lower() for x in pt} - mts)[:40],
+                       "titleOnlyMe": sorted(mts - {x.lower() for x in pt})[:40]})
+        except Exception as e:
+            it["error"] = str(e)[:80]
+        peers.append(it)
+    return {"ok": True, "on": bool(_f.get("word_sync_on", True)),
+            "last": float(_f.get("word_sync_last") or 0),
+            "cats": len(mine["categories"]), "titles": len(mine["titles"]),
+            "running": bool(_ws.get("running")), "peers": peers,
+            "log": list(_ws.get("log") or [])[-12:]}
+
+
+def ws_push(force=False):
+    """把本端词库推给同容器的其它实例；force=True 时忽略「自动同步」开关（手动点按钮用）"""
+    if not force and not _f.get("word_sync_on", True):
+        return {"ok": False, "error": "自动同步已关闭"}
+    if _ws.get("running"):
+        return {"ok": True, "skipped": True}
+    mine = ws_words()
+    if not mine["categories"] and not mine["titles"]:
+        return {"ok": False, "error": "本端词库为空，已拒绝覆盖对方"}
+    _ws["running"] = True
+    done, fail = [], []
+    try:
+        raw = json.dumps({"categories": mine["categories"], "titles": mine["titles"],
+                          "_wsync": 1}, ensure_ascii=False).encode()
+        for p in ws_peers():
+            try:
+                req = urllib.request.Request(p["url"].rstrip("/") + "/api/config", data=raw,
+                                             headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=WS_TIMEOUT) as r:
+                    json.loads(r.read().decode("utf-8", "ignore"))
+                done.append(p["port"])
+            except Exception as e:
+                fail.append(p["port"])
+                ws_log("推送 :%d 失败 %s" % (p["port"], str(e)[:60]))
+        if done:
+            save_config({"wordSyncLast": time.time()})
+            ws_log("词库已同步到 %s（分类 %d · 标题 %d）"
+                   % ("、".join(":%d" % x for x in done), len(mine["categories"]), len(mine["titles"])))
+        return {"ok": bool(done), "pushed": done, "failed": fail}
+    finally:
+        _ws["running"] = False
+
+
+def ws_pull():
+    """从对方实例拉词库（并集合并，本端已有的词不动），合并后再推回去让两端一致"""
+    mine = ws_words()
+    seen_c = {x.lower() for x in mine["categories"]}
+    seen_t = {x.lower() for x in mine["titles"]}
+    addc = addt = 0
+    ok = False
+    for p in ws_peers():
+        try:
+            c = _ws_peer_cfg(p)
+        except Exception as e:
+            ws_log("读取 :%d 失败 %s" % (p["port"], str(e)[:60]))
+            continue
+        ok = True
+        for w in (c.get("categories") or []):
+            w = str(w).strip()
+            if w and w.lower() not in seen_c:
+                mine["categories"].append(w)
+                seen_c.add(w.lower())
+                addc += 1
+        for w in (c.get("titles") or []):
+            w = str(w).strip()
+            if w and w.lower() not in seen_t:
+                mine["titles"].append(w)
+                seen_t.add(w.lower())
+                addt += 1
+        break
+    if not ok:
+        return {"ok": False, "error": "对方实例读取失败"}
+    if addc or addt:
+        save_config({"categories": mine["categories"], "titles": mine["titles"], "_wsync": 1})
+        ws_log("从对方拉取：新增分类 %d · 标题 %d，已合并并回推" % (addc, addt))
+        ws_push(force=True)
+    else:
+        ws_log("从对方拉取：两端词库已一致，无需合并")
+    return {"ok": True, "addedCats": addc, "addedTitles": addt}
+
+
+def ws_action(body):
+    act = str((body or {}).get("action") or "status").strip().lower()
+    if act in ("on", "off"):
+        save_config({"wordSyncEnabled": act == "on"})
+        return ws_status()
+    if act == "push":
+        ws_push(force=True)
+        return ws_status()
+    if act == "pull":
+        ws_pull()
+        return ws_status()
+    return ws_status()
 
 
 def agg_build(force=False):
@@ -6006,6 +6170,8 @@ class Handler(BaseHTTPRequestHandler):
                                              "min": int(_f.get("asort_min") or 2),
                                              "scope": str(_f.get("asort_scope") or "all"),
                                              "failLast": bool(_f.get("asort_fail_last", True))}})
+            if p.path == "/api/probe":
+                return self.handle_probe((qs.get("text") or [""])[0])
             if p.path == "/api/test":
                 return self.handle_test((qs.get("q") or [""])[0])
             if p.path == "/api/tvbox":
@@ -6071,6 +6237,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": True, **acq_snapshot()})
             if p.path in ("/api/srcstat", "/api/src/health"):
                 return self._json(sh_snapshot())
+            if p.path == "/api/wordsync":
+                return self._json(ws_status())
             if p.path in ("/hgplay", "/hgplay.m3u8"):
                 return self.handle_hgplay(qs)
             if p.path.startswith("/custom/"):
@@ -6122,6 +6290,9 @@ class Handler(BaseHTTPRequestHandler):
             if p.path == "/api/config":
                 save_config(body)
                 return self._json({"ok": True, "cats": len(_f["cats"]), "titles": len(_f["titles"])})
+            if p.path == "/api/wordsync":
+                # 屏蔽词自动同步：{action: status|on|off|scan|del|clear|restore|promote|promoteone, w?}
+                return self._json(ws_action(body))
             if p.path == "/api/customsrc":
                 # 整表覆盖：前端传 {items:[{id,name,api,type,enabled,order}...]}
                 items = body.get("items") if isinstance(body.get("items"), list) else None
@@ -6476,6 +6647,38 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             return self._json({"ok": False, "error": str(e)}, 400)
         return self._json({"ok": True, "updated": logo_updated()})
+
+    def handle_probe(self, text):
+        """词库自检：判断一段文字会不会被拦、命中哪一层、命中哪些词（纯本地，不打上游）"""
+        t = str(text or "")[:4000]
+        if not t.strip():
+            return self._json({"ok": False, "error": "text empty"})
+        on = bool(_f.get("filter_on", True))
+        cat_hit = bool(bad_cat_item(t))
+        title_hit = bool(bad_title(t))
+        deep_hit = bool(bad_video({"vod_content": t}, deep=True))
+        low = t.lower()
+        words, seen = [], set()
+        for w in list(_f.get("cats") or []) + list(_f.get("titles") or []):
+            wl = str(w or "").strip()
+            if not wl:
+                continue
+            wll = wl.lower()
+            if wll in seen:
+                continue
+            if all(ord(ch) < 128 for ch in wll) and len(wll) <= 3:
+                hit = bool(re.search(r"(?<![a-z0-9])" + re.escape(wll) + r"(?![a-z0-9])", low))
+            else:
+                hit = wll in low
+            if hit:
+                seen.add(wll)
+                words.append(wl)
+        layer = "分类" if cat_hit else ("标题" if title_hit else ("详情" if deep_hit else ""))
+        return self._json({"ok": True, "filterOn": on,
+                           "catOn": bool(_f.get("cats_on", True)),
+                           "titleOn": bool(_f.get("titles_on", True)),
+                           "hit": bool(cat_hit or title_hit or deep_hit),
+                           "layer": layer, "words": words[:40]})
 
     def handle_test(self, q):
         if not q:

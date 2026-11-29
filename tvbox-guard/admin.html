@@ -49,6 +49,17 @@ button:disabled{opacity:.35;cursor:not-allowed}
 .chip span{cursor:pointer;color:#8b93a7;font-size:15px;line-height:1;user-select:none}
 .chip span:hover{color:var(--red)}
 .addrow{display:flex;gap:8px}
+textarea{flex:1;width:100%;background:#12151c;border:1px solid #262b38;border-radius:8px;color:var(--txt);
+ padding:9px 12px;font-size:13px;outline:none;min-width:0;font-family:inherit;line-height:1.6;resize:vertical}
+textarea:focus{border-color:var(--blue)}
+.wtools{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px}
+.wtools input[type=text]{flex:1 1 150px}
+.wtools .cnt{font-size:11.5px;color:var(--muted);margin-left:auto;white-space:nowrap}
+.chip.sel{background:#1b2a4a;border-color:#2f5aa8;color:#cfe0ff}
+.chip.own{opacity:.4}
+.chip.own span{display:none}
+.chip.risk{border-style:dashed}
+.chips.empty{display:block}
 input[type=text],input[type=number]{flex:1;background:#12151c;border:1px solid #262b38;border-radius:8px;color:var(--txt);
  padding:9px 12px;font-size:13px;outline:none;min-width:0}
 input:focus{border-color:var(--blue)}
@@ -261,7 +272,7 @@ td .op.warn:hover{background:#3a2226;color:#ff8c8c}
     <button data-p="cache">缓存管理</button>
     <button data-p="logo">LOGO 设置</button>
   </nav>
-  <div class="sidefoot">端口 <b id="ftPort">—</b> · <span id="ftName">局域网管理</span><br><span id="version">v2.18</span></div>
+  <div class="sidefoot">端口 <b id="ftPort">—</b> · <span id="ftName">局域网管理</span><br><span id="version">v2.22</span></div>
 </aside>
 
 <main>
@@ -471,21 +482,98 @@ td .op.warn:hover{background:#3a2226;color:#ff8c8c}
       </div>
     </div>
     <div class="card">
+      <h2>词库概览 <small>三层过滤共用，去重后才是真正生效的词</small></h2>
+      <div class="grid">
+        <div class="stat"><div class="n" id="w-cat">-</div><div class="l">分类屏蔽词</div></div>
+        <div class="stat"><div class="n" id="w-title">-</div><div class="l">标题 / 详情屏蔽词</div></div>
+        <div class="stat"><div class="n" id="w-eff">-</div><div class="l">去重后生效</div></div>
+        <div class="stat"><div class="n" id="w-short">-</div><div class="l">英文短词（词边界匹配）</div></div>
+      </div>
+      <div class="muted" style="margin-top:10px;line-height:1.9">
+        判定顺序：<b>分类名</b>命中分类词库 → 剔除；<b>片名</b>命中任一库 → 剔除；<b>简介 / 演员 / 导演 / 编剧 / 地区 / 语言 / 备注 / 标签</b>命中标题词库或分类词库的中文词 → 剔除。任一命中即整条屏蔽。<br>
+        分类词库里的中文词会<b>自动参与详情过滤</b>，不必重复加到标题词库；<code>av</code>、<code>r18</code> 这类纯英文短词只在标题与独立词边界匹配，避免误伤 <code>have</code>、<code>brave</code>。<br>
+        这里的统计就是<b>本端实际生效</b>的词；两端词库由下方「屏蔽词自动同步」保持一致——在 3032 或 3035 任一端改完保存，另一端会自动跟随。
+      </div>
+    </div>
+    <div class="card" id="wsCard">
+      <h2>屏蔽词自动同步 <small id="wsHint">3032 与 3035 共用一个词库：改一端，另一端自动跟随</small></h2>
+      <div class="field">
+        <div><div class="t">保存后自动同步</div><div class="d">在任一实例的「屏蔽词」页保存词库，都会自动把<b>分类词库 + 标题词库</b>推给另一个实例；对方只收词库，不动片源、过滤开关、TVBOX 下发等其它设置</div></div>
+        <div class="ctl"><label class="switch"><input type="checkbox" id="wsOn" onchange="wsToggle()"><i></i></label></div>
+      </div>
+      <div class="grid" style="margin-top:8px">
+        <div class="stat"><div class="n" id="ws-cat">-</div><div class="l">本端分类词</div></div>
+        <div class="stat"><div class="n" id="ws-title">-</div><div class="l">本端标题词</div></div>
+        <div class="stat"><div class="n" id="ws-peer">-</div><div class="l">对方 分类 / 标题</div></div>
+        <div class="stat"><div class="n" id="ws-last">-</div><div class="l">上次同步</div></div>
+      </div>
+      <div class="rowbtns" style="margin-top:12px">
+        <button onclick="wsPush()">立即同步到对方</button>
+        <button class="ghost" onclick="wsPull()">从对方拉取</button>
+        <button class="ghost" onclick="loadWordSync()">刷新对比</button>
+        <span class="muted" id="wsInfo">—</span>
+      </div>
+      <div id="wsDiff" style="margin-top:12px"></div>
+      <div class="muted" id="wsLog" style="margin-top:10px;line-height:1.9"></div>
+    </div>
+    <div class="card">
       <h2>分类屏蔽词 <small id="catHint">命中即从机顶盒分类栏剔除</small></h2>
+      <div class="wtools">
+        <input type="text" id="catFilter" placeholder="筛选词条…" oninput="renderChips()">
+        <button class="ghost" onclick="sortWords('cat')">按拼音排序</button>
+        <button class="ghost" onclick="clearWords('cat')">清空</button>
+        <span class="cnt" id="catCnt"></span>
+      </div>
       <div class="chips" id="cats"></div>
-      <div class="addrow"><input type="text" id="newcat" placeholder="输入新词，回车添加，如：夜场"
+      <div class="addrow"><input type="text" id="newcat" placeholder="单个词，回车添加，如：夜场"
         onkeydown="if(event.key==='Enter')addWord('cat')"><button onclick="addWord('cat')">添加</button></div>
+      <div style="margin-top:10px">
+        <div class="muted" style="margin-bottom:6px">批量粘贴：换行、逗号、顿号、空格、分号、竖线都能当分隔符，自动去重</div>
+        <textarea id="newcats" rows="3" placeholder="伦理 里番&#10;成人，福利，写真&#10;三级片、无码、擦边"></textarea>
+        <div class="rowbtns"><button onclick="addWords('cat')">批量加入</button>
+          <span class="muted">只改页面，点下面「保存词库并生效」才写入</span></div>
+      </div>
       <div class="rowbtns"><button onclick="saveWords()">保存词库并生效</button><span class="muted">改完词库后保存，无需重启</span></div>
     </div>
     <div class="card">
-      <h2>标题屏蔽词 <small id="titleHint">片名 + 详情字段（简介 / 演员 / 导演 / 地区 / 备注）任一命中即屏蔽</small></h2>
+      <h2>标题 / 详情屏蔽词 <small id="titleHint">片名 + 详情字段（简介 / 演员 / 导演 / 地区 / 备注）任一命中即屏蔽</small></h2>
+      <div class="wtools">
+        <input type="text" id="titleFilter" placeholder="筛选词条…" oninput="renderChips()">
+        <button class="ghost" onclick="sortWords('title')">按拼音排序</button>
+        <button class="ghost" onclick="clearWords('title')">清空</button>
+        <span class="cnt" id="titleCnt"></span>
+      </div>
       <div class="chips" id="titles"></div>
-      <div class="addrow"><input type="text" id="newtitle" placeholder="输入新词，回车添加"
+      <div class="addrow"><input type="text" id="newtitle" placeholder="单个词，回车添加"
         onkeydown="if(event.key==='Enter')addWord('title')"><button onclick="addWord('title')">添加</button></div>
+      <div style="margin-top:10px">
+        <div class="muted" style="margin-bottom:6px">批量粘贴：换行、逗号、顿号、空格、分号、竖线都能当分隔符，自动去重</div>
+        <textarea id="newtitles" rows="3" placeholder="调教 重口 擦边&#10;迷奸，偷情，乱伦"></textarea>
+        <div class="rowbtns"><button onclick="addWords('title')">批量加入</button>
+          <span class="muted">只改页面，点下面「保存词库并生效」才写入</span></div>
+      </div>
       <div class="rowbtns"><button onclick="saveWords()">保存词库并生效</button><span class="muted">保存后立即生效，无需重启</span></div>
     </div>
     <div class="card">
-      <h2>拦截测试</h2>
+      <h2>推荐保护词库 <small>点词切换选中 · 只补词库里还没有的</small></h2>
+      <div class="muted" style="margin-bottom:10px;line-height:1.8">
+        默认选中的是与成人内容强相关的词，误伤风险低；<b>虚线框</b>的是高危词（如「学生」「偷拍」可能误伤正常影视剧），点一下才会选中。补齐后仍需点上面的「保存词库并生效」。
+      </div>
+      <div style="margin-bottom:6px"><b style="font-size:12.5px;color:#aab2c5">分类词库</b></div>
+      <div class="chips" id="recoCat"></div>
+      <div style="margin:6px 0"><b style="font-size:12.5px;color:#aab2c5">标题 / 详情词库</b></div>
+      <div class="chips" id="recoTitle"></div>
+      <div class="rowbtns"><button onclick="applyReco()">补齐选中的词</button>
+        <button class="ghost" onclick="recoReset()">恢复默认勾选</button>
+        <span class="muted" id="recoInfo">—</span></div>
+    </div>
+    <div class="card">
+      <h2>拦截测试 <small>先测一段文字，再测真实片源，确认不漏也不误伤</small></h2>
+      <div class="muted" style="margin-bottom:8px">① 贴一段片名 / 简介 / 演员表，看会不会被屏蔽、命中哪个词</div>
+      <textarea id="probeText" rows="3" placeholder="例：都市情感剧，主演：某某，简介：……"></textarea>
+      <div class="rowbtns" style="margin-top:10px"><button onclick="probeText()">检查这段文字</button></div>
+      <div id="proberes" style="margin-top:12px"></div>
+      <div class="muted" style="margin:16px 0 8px">② 搜真实片源，看各源经网关过滤前后的条数</div>
       <div class="addrow"><input type="text" id="q" placeholder="输入片名或关键词，如：狂飙"
         onkeydown="if(event.key==='Enter')runTest()"><button onclick="runTest()">测试</button></div>
       <div id="testres" style="margin-top:14px"></div>
@@ -1276,7 +1364,7 @@ async function loadStatus(){
   }
   $('s-img').textContent=(st.imgMB??0);
   ADULT=!!st.adultMode; applyAdultMode();
-  if($('version')) $('version').textContent=(INST&&INST.version)||st.version||'v2.18';
+  if($('version')) $('version').textContent=(INST&&INST.version)||st.version||'v2.22';
   $('pillText').textContent='运行中 · '+(st.sourcesEnabled??st.sources)+'/'+st.sources+' 源启用';
   const off=[];
   if(st.filterOn===false) off.push('屏蔽已关闭');
@@ -1770,23 +1858,235 @@ function renderClients(dev){
 }
 
 /* ---------- 屏蔽词 ---------- */
-function renderChips(){
-  [['cats','categories'],['titles','titles']].forEach(([box,key])=>{
-    const el=$(box);el.innerHTML='';
-    CFG[key].forEach((w,i)=>{
-      const d=document.createElement('div');d.className='chip';
-      const b=document.createElement('b');b.textContent=w;
-      const s=document.createElement('span');s.textContent='×';s.title='移除';
-      s.onclick=()=>{CFG[key].splice(i,1);renderChips();};
-      d.appendChild(b);d.appendChild(s);el.appendChild(d);
+const RECO={
+  categories:[
+    ['伦理',1],['倫理',1],['里番',1],['成人',1],['福利',1],['情色',1],['色情',1],['激情',1],
+    ['三级',1],['三级片',1],['av',1],['女优',1],['男优',1],['18禁',1],['限制级',1],['r18',1],
+    ['人妖',1],['巨乳',1],['自拍',1],['凸凸',1],['啪啪',1],['做爱',1],['援交',1],
+    ['夜色',1],['花边',1],['日本伦理',1],['西方伦理',1],['韩国伦理',1],['港台三级',1],['三级伦理',1],
+    ['福利视频',1],['海外抖音',1],['两性课堂',1],['里番动漫',1],['伦理片',1],['理论片',1],['写真热舞',1],['擦边短剧',1],
+    ['无码',1],['有码',1],['无修正',1],['肉番',1],['工口',1],['成人动漫',1],['痴女',1],['未亡人',1],
+    ['写真',0],['走光',0],['偷拍',0],['夜场',0],['主播',0],['按摩',0],['桑拿',0]
+  ],
+  titles:[
+    ['调教',1],['重口',1],['擦边',1],['诱惑',1],['福利姬',1],['探花',1],['黑料',1],['换脸',1],
+    ['迷奸',1],['迷药',1],['偷情',1],['乱伦',1],['近亲',1],['人妻',1],['熟女',1],['少妇',1],
+    ['三级片',1],['无码',1],['有码',1],['无修正',1],['里番',1],['肉番',1],['工口',1],['禁片',1],
+    ['床戏',1],['激情戏',1],['裸照',1],['脱衣',1],['未亡人',1],['痴女',1],['SM',1],
+    ['学生',0],['正太',0],['幼女',0],['童颜',0],['明星脸',0],['母狗',0],['裸',0]
+  ]
+};
+const RECO_ON={categories:{},titles:{}};
+function recoKey(kind){return kind==='cat'?'categories':'titles';}
+function renderReco(){
+  [['recoCat','categories'],['recoTitle','titles']].forEach(([box,key])=>{
+    const el=$(box); if(!el) return; el.innerHTML='';
+    RECO[key].forEach(([w,def])=>{
+      const own=(CFG[key]||[]).some(x=>String(x).toLowerCase()===w.toLowerCase());
+      const on=own||(w in RECO_ON[key]?RECO_ON[key][w]:!!def);
+      const d=document.createElement('div');
+      d.className='chip'+(on?' sel':'')+(own?' own':'')+(def?'':' risk');
+      const b=document.createElement('b'); b.textContent=w;
+      d.appendChild(b);
+      if(!own){
+        d.title='点一下'+(on?'取消选取':'选取');
+        d.onclick=()=>{RECO_ON[key][w]=!on;renderReco();};
+      }else d.title='词库里已有';
+      el.appendChild(d);
     });
   });
+  const info=$('recoInfo');
+  if(info){
+    let n=0;
+    [['categories'],['titles']].forEach(([key])=>{
+      RECO[key].forEach(([w,def])=>{
+        const own=(CFG[key]||[]).some(x=>String(x).toLowerCase()===w.toLowerCase());
+        const on=own||(w in RECO_ON[key]?RECO_ON[key][w]:!!def);
+        if(!own&&on) n++;
+      });
+    });
+    info.textContent=n?'选中的 '+n+' 个词尚未加入词库':'选中的词都已在词库里';
+  }
+}
+function applyReco(){
+  let add=0,miss=[];
+  ['categories','titles'].forEach(key=>{
+    RECO[key].forEach(([w,def])=>{
+      const own=(CFG[key]||[]).some(x=>String(x).toLowerCase()===w.toLowerCase());
+      const on=own||(w in RECO_ON[key]?RECO_ON[key][w]:!!def);
+      if(own||!on) return;
+      (CFG[key]=CFG[key]||[]).push(w); add++;
+    });
+  });
+  if(!add){toast('没有需要补的词');return;}
+  renderChips();
+  toast('已补入 '+add+' 个词 · 点上方「保存词库并生效」写入');
+}
+function recoReset(){
+  RECO_ON.categories={}; RECO_ON.titles={}; renderReco(); toast('已恢复默认勾选');
+}
+
+/* ---------- 屏蔽词自动同步（word_sync） ---------- */
+let WS={on:true,peers:[]};
+function wsDiffRow(label,arr){
+  if(!arr||!arr.length) return '';
+  return '<div style="margin-top:6px"><span class="muted">'+esc(label)+'：</span>'
+    +arr.map(w=>'<span class="chip" style="margin:0 6px 6px 0"><b>'+esc(w)+'</b></span>').join('')+'</div>';
+}
+function renderWordSync(){
+  if($('wsOn')) $('wsOn').checked=!!WS.on;
+  if($('ws-cat')) $('ws-cat').textContent=(WS.cats!=null?WS.cats:'-');
+  if($('ws-title')) $('ws-title').textContent=(WS.titles!=null?WS.titles:'-');
+  const p=(WS.peers||[])[0]||null;
+  if($('ws-peer')) $('ws-peer').textContent=p?(p.ok?(p.cats+' / '+p.titles):'读取失败'):'无';
+  if($('ws-last')) $('ws-last').textContent=WS.running?'同步中…':(WS.last?agoText(Math.max(0,Date.now()/1000-WS.last)):'未同步过');
+  if($('wsInfo')) $('wsInfo').textContent=WS.on?'保存词库后自动推送':'自动同步已关闭 · 只能手动点「立即同步到对方」';
+  const df=$('wsDiff');
+  if(df){
+    if(!p){
+      df.innerHTML='<span class="muted">没有检测到另一个实例（容器里只跑了一个端口）</span>';
+    }else if(!p.ok){
+      df.innerHTML='<span class="muted">读取对方词库失败：'+esc(p.error||'对方未响应')+' · 可点「立即同步到对方」用本端词库覆盖它</span>';
+    }else{
+      const same=!(p.catOnlyPeer.length||p.catOnlyMe.length||p.titleOnlyPeer.length||p.titleOnlyMe.length);
+      let h=same
+        ? '<span style="color:#39d98a">两端词库一致（分类 '+p.cats+' · 标题 '+p.titles+'）</span>'
+        : '<span style="color:var(--warn,#ffb020)">两端词库不一致 · 点「立即同步到对方」用本端覆盖，或「从对方拉取」合并</span>';
+      h+=wsDiffRow('对方多出的分类',p.catOnlyPeer)+wsDiffRow('本端多出的分类',p.catOnlyMe)
+        +wsDiffRow('对方多出的标题词',p.titleOnlyPeer)+wsDiffRow('本端多出的标题词',p.titleOnlyMe);
+      df.innerHTML=h;
+    }
+  }
+  if($('wsLog')){
+    const lg=(WS.log||[]).slice(-4).map(x=>esc(x.text)).join('<br>');
+    $('wsLog').innerHTML='同步只搬「分类词库 + 标题词库」，两端的过滤开关、片源停用、TVBOX 下发都各管各的。'
+      +(lg?'<br><span class="muted">'+lg+'</span>':'');
+  }
+}
+async function loadWordSync(){
+  const j=await api('/api/wordsync');
+  if(!j||!j.ok) return;
+  WS=j; renderWordSync();
+}
+async function wsPost(body){
+  const j=await api('/api/wordsync',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  if(j&&j.ok){WS=j;renderWordSync();}
+  return j;
+}
+async function wsToggle(){
+  const on=$('wsOn').checked;
+  await wsPost({action:on?'on':'off'});
+  toast(on?'已开启词库自动同步':'已关闭词库自动同步');
+}
+async function wsPush(){
+  const n=(WS.cats||0)+(WS.titles||0);
+  if(!n){toast('本端词库是空的，先加词再同步');return;}
+  if(!confirm('用本端词库覆盖另一个实例？对方会变成：分类 '+WS.cats+' 条 · 标题 '+WS.titles+' 条。')) return;
+  const j=await wsPost({action:'push'});
+  if(j&&j.ok){
+    const done=(j.peers||[]).filter(x=>x.ok).map(x=>': '+x.port);
+    toast('已同步到 '+(done.join('、')||'对方')); loadWords(); loadStatus();
+  }else toast('同步失败：'+((j&&j.error)||'对方未响应'));
+}
+async function wsPull(){
+  if(!confirm('从另一个实例拉取词库？会取两端的并集，本端独有的词不会丢。')) return;
+  const j=await wsPost({action:'pull'});
+  if(j&&j.ok){
+    toast('已合并：新增分类 '+(j.addedCats||0)+' 条 · 标题 '+(j.addedTitles||0)+' 条');
+    loadWords(); loadStatus();
+  }else toast('拉取失败：'+((j&&j.error)||'对方未响应'));
+}
+function paintWordStats(){
+  const cat=CFG.categories||[], tit=CFG.titles||[];
+  const seen=new Set(); let eff=0, short=0;
+  cat.concat(tit).forEach(w=>{
+    const l=String(w||'').trim().toLowerCase();
+    if(!l||seen.has(l)) return;
+    seen.add(l); eff++;
+    if(/^[\x00-\x7f]+$/.test(l)&&l.length<=3) short++;
+  });
+  if($('w-cat'))$('w-cat').textContent=cat.length;
+  if($('w-title'))$('w-title').textContent=tit.length;
+  if($('w-eff'))$('w-eff').textContent=eff;
+  if($('w-short'))$('w-short').textContent=short;
+}
+function renderChips(){
+  const fs=[['cats','categories','catFilter','catCnt'],['titles','titles','titleFilter','titleCnt']];
+  fs.forEach(([box,key,fid,cid])=>{
+    const el=$(box); if(!el) return;
+    const f=($(fid)?String($(fid).value||'').trim().toLowerCase():'');
+    const arr=CFG[key]=CFG[key]||[];
+    const list=f?arr.filter(w=>String(w).toLowerCase().includes(f)):arr;
+    el.innerHTML=''; el.classList.remove('empty');
+    if(!arr.length){
+      el.classList.add('empty');
+      el.innerHTML='<span class="muted">词库为空 · 用下面的输入框批量粘贴，或点「推荐保护词库」补齐</span>';
+    }else if(!list.length){
+      el.classList.add('empty');
+      el.innerHTML='<span class="muted">没有匹配「'+esc(f)+'」的词</span>';
+    }else{
+      list.forEach(w=>{
+        const d=document.createElement('div');d.className='chip';
+        const b=document.createElement('b');b.textContent=w;
+        const s=document.createElement('span');s.textContent='×';s.title='移除';
+        s.onclick=()=>{const i=CFG[key].indexOf(w);if(i>=0)CFG[key].splice(i,1);renderChips();};
+        d.appendChild(b);d.appendChild(s);el.appendChild(d);
+      });
+    }
+    const c=$(cid); if(c) c.textContent=arr.length+' 条'+(f?' · 匹配 '+list.length+' 条':'');
+  });
+  paintWordStats(); renderReco();
+}
+function addToList(key,w){
+  const v=String(w||'').trim().slice(0,40);
+  if(!v) return 0;
+  CFG[key]=CFG[key]||[];
+  if(CFG[key].some(x=>String(x).toLowerCase()===v.toLowerCase())) return 0;
+  CFG[key].push(v); return 1;
 }
 function addWord(kind){
-  const inp=kind==='cat'?$('newcat'):$('newtitle'), key=kind==='cat'?'categories':'titles';
-  const v=inp.value.trim(); if(!v) return;
-  if(!CFG[key].includes(v)){CFG[key].push(v);renderChips();}
-  inp.value='';
+  const inp=kind==='cat'?$('newcat'):$('newtitle'), key=recoKey(kind);
+  const v=String(inp.value||'').trim(); if(!v) return;
+  const n=addToList(key,v);
+  inp.value=''; renderChips();
+  if(!n) toast('「'+v+'」已在词库里');
+}
+function splitWords(s){
+  return String(s||'').split(/[\s,，、;；\/|｜]+/).map(x=>x.trim()).filter(Boolean);
+}
+function addWords(kind){
+  const ta=kind==='cat'?$('newcats'):$('newtitles'), key=recoKey(kind);
+  const arr=splitWords(ta?ta.value:'');
+  if(!arr.length){toast('先粘贴几个词，换行 / 逗号 / 空格都能分隔');return;}
+  let add=0;
+  arr.forEach(w=>{add+=addToList(key,w);});
+  ta.value=''; renderChips();
+  toast('批量加入 '+add+' 条'+(arr.length-add?' · 跳过重复 '+(arr.length-add)+' 条':'')+' · 记得保存');
+}
+function sortWords(kind){
+  const key=recoKey(kind);
+  (CFG[key]=CFG[key]||[]).sort((a,b)=>String(a).localeCompare(String(b),'zh-Hans-CN'));
+  renderChips(); toast('已按拼音排序 · 记得保存');
+}
+function clearWords(kind){
+  const key=recoKey(kind), n=(CFG[key]||[]).length;
+  if(!n){toast('词库已经是空的');return;}
+  if(!confirm('确定清空这 '+n+' 个词？清空后这些内容不再被屏蔽，点「保存词库并生效」后才真正生效。')) return;
+  CFG[key]=[]; renderChips(); toast('已清空 · 记得保存才生效');
+}
+async function probeText(){
+  const t=String(($('probeText')||{}).value||'').trim();
+  if(!t){toast('先贴一段文字');return;}
+  $('proberes').innerHTML='<span class="muted">检查中…</span>';
+  const j=await api('/api/probe?text='+encodeURIComponent(t));
+  if(!j||!j.ok){$('proberes').innerHTML='<span class="muted">失败：'+esc((j&&j.error)||'接口不可用')+'</span>';return;}
+  const head=!j.filterOn
+    ? '<b style="color:#ffb020">屏蔽总开关已关闭</b> · 以下结果仅作参考，实际不会拦截'
+    : (j.hit?'<b style="color:#ff6b6b">会被屏蔽</b>'+(j.layer?' · 命中层：'+esc(j.layer):'')
+            :'<b style="color:#39d98a">不会被屏蔽</b>');
+  const words=(j.words||[]).map(w=>'<span class="chip" style="margin:0 6px 6px 0"><b>'+esc(w)+'</b></span>').join('');
+  $('proberes').innerHTML='<div class="muted" style="line-height:1.8">'+head+'</div>'+
+    (words?'<div style="margin-top:8px"><div class="muted" style="margin-bottom:6px">命中的词</div><div class="chips">'+words+'</div></div>':'');
 }
 async function loadWords(){
   const c=await api('/api/config');
@@ -1796,6 +2096,7 @@ async function loadWords(){
   if($('catOn')) $('catOn').checked=(c.categoryFilterEnabled!==false);
   if($('titleOn')) $('titleOn').checked=(c.titleFilterEnabled!==false);
   paintFilterUI(false);
+  loadWordSync();
 }
 function applyAdultMode(){
   const n=$('adultNotice'); if(n) n.style.display=ADULT?'':'none';
@@ -1813,7 +2114,7 @@ function paintFilterUI(dirty){
     $('catHint').style.color=(!allOn||!catOn)?wr:'';
   }
   if($('titleHint')){
-    $('titleHint').textContent=!allOn?'总开关已关闭 · 全部放行':(titleOn?'搜索/列表条目二次过滤':'已关闭 · 标题不过滤');
+    $('titleHint').textContent=!allOn?'总开关已关闭 · 全部放行':(titleOn?'片名 + 简介/演员/导演/地区/备注，任一命中即屏蔽':'已关闭 · 片名与详情都不过滤');
     $('titleHint').style.color=(!allOn||!titleOn)?wr:'';
   }
   document.querySelectorAll('.field').forEach(f=>{
