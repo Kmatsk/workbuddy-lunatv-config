@@ -18,7 +18,7 @@ LUNA = os.environ.get("LUNA_BASE", "http://192.168.3.100:3030")
 SELF = os.environ.get("SELF_BASE", "http://192.168.3.100:3032")
 LISTEN_PORT = int(os.environ.get("GUARD_PORT", "3032"))
 CONFIG_PATH = os.environ.get("GUARD_CONFIG", "/app/config.json")
-ADMIN_VER = "v2.14"
+ADMIN_VER = "v2.15"
 START_TS = time.time()
 try:
     SELF_HOST = (urllib.parse.urlsplit(SELF).hostname or "").strip()
@@ -4853,11 +4853,16 @@ def agg_flt_query(flt):
 
 
 def agg_pool_ttl():
-    """分类页缓存有效期：自动采集开着时至少撑到下一轮，这样客户端浏览不用回源"""
-    t = AGG_POOL_TTL
+    """分类页缓存有效期。
+    自动采集只是「后台预热」，不该决定前端数据新鲜度——原来跟 3 小时采集间隔绑定，
+    剧更新后要等 3 小时才显示。现在：按需采集开启 = 固定 10 分钟，过期后第一个访问
+    的人触发回源，剧集/更新集数最多 10 分钟就能看到；只有关掉按需采集（纯靠预采集）
+    时才退回跟采集间隔走。"""
+    if _f.get("agg_lazy", True):
+        return AGG_POOL_TTL
     if _f.get("agg_auto_on"):
-        t = max(t, min(86400, int(_f.get("agg_auto_sec") or 3600) + 300))
-    return t
+        return max(AGG_POOL_TTL, min(86400, int(_f.get("agg_auto_sec") or 3600) + 300))
+    return 86400
 
 
 def agg_cat_ttl():

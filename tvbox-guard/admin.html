@@ -261,7 +261,7 @@ td .op.warn:hover{background:#3a2226;color:#ff8c8c}
     <button data-p="cache">缓存管理</button>
     <button data-p="logo">LOGO 设置</button>
   </nav>
-  <div class="sidefoot">端口 <b id="ftPort">—</b> · <span id="ftName">局域网管理</span><br><span id="version">v2.14</span></div>
+  <div class="sidefoot">端口 <b id="ftPort">—</b> · <span id="ftName">局域网管理</span><br><span id="version">v2.15</span></div>
 </aside>
 
 <main>
@@ -862,7 +862,8 @@ td .op.warn:hover{background:#3a2226;color:#ff8c8c}
       <div class="muted" style="margin:0 0 12px;line-height:1.9">
         不做常驻循环抓取：打开「自动采集」后，到点（按间隔或每天固定时刻）跑一轮<b>有预算的预采集</b>，抓完立刻停止等下一次；
         平时客户端浏览只在「客户端触发采集」打开时才回源，关掉就只读缓存。<br>
-        推荐用法：热门分类（大分类 + 前 N 个细分类）用自动采集提前热好，冷门分类交给客户端触发。
+        推荐用法：热门分类（大分类 + 前 N 个细分类）用自动采集提前热好，冷门分类交给客户端触发。<br>
+        <b>剧集更新</b>：分类页缓存固定 10 分钟（「客户端触发采集」开启时），过期后有人访问就回源，新集/新片最迟 10 分钟可见；<b>采集间隔只决定后台预热频率，不再拖慢前端更新</b>。
       </div>
       <div class="grid" style="margin:0 0 14px">
         <div class="stat"><div class="n" id="ac-cats">-</div><div class="l">本轮已采分类</div></div>
@@ -1270,7 +1271,7 @@ async function loadStatus(){
   }
   $('s-img').textContent=(st.imgMB??0);
   ADULT=!!st.adultMode; applyAdultMode();
-  if($('version')) $('version').textContent=(INST&&INST.version)||st.version||'v2.14';
+  if($('version')) $('version').textContent=(INST&&INST.version)||st.version||'v2.15';
   $('pillText').textContent='运行中 · '+(st.sourcesEnabled??st.sources)+'/'+st.sources+' 源启用';
   const off=[];
   if(st.filterOn===false) off.push('屏蔽已关闭');
