@@ -18,7 +18,7 @@ LUNA = os.environ.get("LUNA_BASE", "http://192.168.3.100:3030")
 SELF = os.environ.get("SELF_BASE", "http://192.168.3.100:3032")
 LISTEN_PORT = int(os.environ.get("GUARD_PORT", "3032"))
 CONFIG_PATH = os.environ.get("GUARD_CONFIG", "/app/config.json")
-ADMIN_VER = "v2.13"
+ADMIN_VER = "v2.14"
 START_TS = time.time()
 try:
     SELF_HOST = (urllib.parse.urlsplit(SELF).hostname or "").strip()
@@ -1079,6 +1079,24 @@ def _detail_words():
     _dw_cache["key"] = key
     _dw_cache["words"] = out
     return out
+
+
+def _word_hit(text, words=None):
+    """文本是否命中屏蔽词库。
+    纯 ASCII 短词（av / r18）按词边界匹配，避免 av 命中 have、brave 这类英文单词。"""
+    low = str(text or "").lower()
+    if not low:
+        return False
+    for w in (words if words is not None else (list(_f["cats"]) + list(_f["titles"]))):
+        wl = str(w or "").strip().lower()
+        if not wl:
+            continue
+        if all(ord(ch) < 128 for ch in wl) and len(wl) <= 3:
+            if re.search(r"(?<![a-z0-9])" + re.escape(wl) + r"(?![a-z0-9])", low):
+                return True
+        elif wl in low:
+            return True
+    return False
 
 
 def bad_video(v, deep=False):
@@ -4086,7 +4104,8 @@ def merge_search(base_key, query, targets=None, limit=None, min_targets=2, cap=8
             if bad_cat_item(v.get("type_name") or ""):
                 bump("cat", 1)
                 continue
-            if bad_video(v):
+            # 搜索结果同样走三层：分类 / 标题 / 简介演员等详情字段，任一命中即剔除
+            if bad_video(v, deep=True):
                 bump("title", 1)
                 continue
             if not _relevant(v):             # 片名与搜索词无关（上游拆词模糊匹配）→ 不显示
@@ -6241,7 +6260,7 @@ class Handler(BaseHTTPRequestHandler):
         active = [(k, v) for k, v in srcs.items() if not src_off(k)]
         with ThreadPoolExecutor(max_workers=6) as ex:
             results = list(ex.map(one, active))
-        word_blocked = any(w in q.lower() for w in _f["cats"] + _f["titles"])
+        word_blocked = _word_hit(q)
         self._json({"ok": True, "wordBlocked": word_blocked, "results": results})
 
     def handle_tvbox(self):
@@ -6393,8 +6412,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, json.dumps(out, ensure_ascii=False).encode())
         # 搜索：全部（或指定数量）启用源并行搜，合并去重
         if wd:
-            wd_hit = _f.get("filter_on", True) and any(
-                w in wd.lower() for w in _f["cats"] + _f["titles"])
+            wd_hit = _f.get("filter_on", True) and _word_hit(wd)
             search_bump(wd, blocked=wd_hit)
             if wd_hit:
                 bump("title")
@@ -6550,7 +6568,7 @@ class Handler(BaseHTTPRequestHandler):
             # 屏蔽开关开启时，搜索词本身命中黑名单 → 整个搜索直接返回空。
             # 部分源是模糊匹配，搜屏蔽词会返回一堆不含屏蔽词的擦边内容，逐条过滤拦不住
             wd0 = (qs0.get("wd") or [""])[0]
-            wd_hit = _f.get("filter_on", True) and any(w in wd0.lower() for w in _f["cats"] + _f["titles"])
+            wd_hit = _f.get("filter_on", True) and _word_hit(wd0)
             search_bump(wd0, blocked=wd_hit)   # 搜索统计：含缓存命中与被拦截的搜索
             if wd_hit:
                 bump("title")

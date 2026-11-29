@@ -261,7 +261,7 @@ td .op.warn:hover{background:#3a2226;color:#ff8c8c}
     <button data-p="cache">缓存管理</button>
     <button data-p="logo">LOGO 设置</button>
   </nav>
-  <div class="sidefoot">端口 <b id="ftPort">—</b> · <span id="ftName">局域网管理</span><br><span id="version">v2.13</span></div>
+  <div class="sidefoot">端口 <b id="ftPort">—</b> · <span id="ftName">局域网管理</span><br><span id="version">v2.14</span></div>
 </aside>
 
 <main>
@@ -467,7 +467,7 @@ td .op.warn:hover{background:#3a2226;color:#ff8c8c}
       <div class="rowbtns" style="margin-top:14px">
         <button onclick="saveFilter()">保存并生效</button>
         <button class="ghost" onclick="loadWords()">还原</button>
-        <span class="muted" id="filterInfo">拨动开关后点「保存并生效」才会写入；机顶盒刷新配置或重开 App 后看到变化</span>
+        <span class="muted" id="filterInfo">拨动开关后点「保存并生效」才会写入；机顶盒刷新配置或重开 App 后看到变化。搜索同样生效：搜索词命中词库直接返空，结果条目也按分类 / 标题 / 详情过滤</span>
       </div>
     </div>
     <div class="card">
@@ -1270,7 +1270,7 @@ async function loadStatus(){
   }
   $('s-img').textContent=(st.imgMB??0);
   ADULT=!!st.adultMode; applyAdultMode();
-  if($('version')) $('version').textContent=(INST&&INST.version)||st.version||'v2.13';
+  if($('version')) $('version').textContent=(INST&&INST.version)||st.version||'v2.14';
   $('pillText').textContent='运行中 · '+(st.sourcesEnabled??st.sources)+'/'+st.sources+' 源启用';
   const off=[];
   if(st.filterOn===false) off.push('屏蔽已关闭');
