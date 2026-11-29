@@ -261,7 +261,7 @@ td .op.warn:hover{background:#3a2226;color:#ff8c8c}
     <button data-p="cache">缓存管理</button>
     <button data-p="logo">LOGO 设置</button>
   </nav>
-  <div class="sidefoot">端口 <b id="ftPort">—</b> · <span id="ftName">局域网管理</span><br><span id="version">v2.10</span></div>
+  <div class="sidefoot">端口 <b id="ftPort">—</b> · <span id="ftName">局域网管理</span><br><span id="version">v2.12</span></div>
 </aside>
 
 <main>
@@ -1270,7 +1270,7 @@ async function loadStatus(){
   }
   $('s-img').textContent=(st.imgMB??0);
   ADULT=!!st.adultMode; applyAdultMode();
-  if($('version')) $('version').textContent=(INST&&INST.version)||st.version||'v2.10';
+  if($('version')) $('version').textContent=(INST&&INST.version)||st.version||'v2.12';
   $('pillText').textContent='运行中 · '+(st.sourcesEnabled??st.sources)+'/'+st.sources+' 源启用';
   const off=[];
   if(st.filterOn===false) off.push('屏蔽已关闭');

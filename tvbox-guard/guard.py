@@ -18,7 +18,7 @@ LUNA = os.environ.get("LUNA_BASE", "http://192.168.3.100:3030")
 SELF = os.environ.get("SELF_BASE", "http://192.168.3.100:3032")
 LISTEN_PORT = int(os.environ.get("GUARD_PORT", "3032"))
 CONFIG_PATH = os.environ.get("GUARD_CONFIG", "/app/config.json")
-ADMIN_VER = "v2.10"
+ADMIN_VER = "v2.12"
 START_TS = time.time()
 try:
     SELF_HOST = (urllib.parse.urlsplit(SELF).hostname or "").strip()
@@ -47,6 +47,10 @@ _f = {"cats": list(DEFAULT_CATS), "titles": list(DEFAULT_TITLES),
       "src_limit": 0, "src_active": "", "tmdb_on": True,
       "fo_on": True, "fo_thresh": 3, "fo_list": [],
       "cats_on": True, "titles_on": True, "filter_on": True,
+      # 严格模式：片名 / 分类名 / 影片标签(vod_class) 三处任一命中屏蔽词即剔除
+      "strict": True,
+      # 屏蔽词 × 采集源自动同步：源里出现过的成人分类名自动补进分类词库
+      "word_sync_on": True, "word_sync_skip": [], "auto_words": [], "word_sync_last": 0.0,
       "search_all": True, "search_limit": 0, "pinyin_on": True, "pinyin_aliases": [],
       "agg_on": True, "agg_browse": 8, "agg_search": 0, "agg_tvbox": False, "agg_tvsub": False,
       # TVBOX 下发模式：all=全部普通源 / agg=只下发聚合源 / agg_n=聚合源+前 N 个普通源
@@ -757,6 +761,18 @@ def apply_config(c):
     _f["cats_on"] = bool(c.get("categoryFilterEnabled", True))
     _f["titles_on"] = bool(c.get("titleFilterEnabled", True))
     _f["filter_on"] = bool(c.get("filterEnabled", True))
+    # 严格模式：片名 / 分类名 / 影片标签(vod_class) 任一命中屏蔽词就剔除
+    _f["strict"] = bool(c.get("strictEnabled", True))
+    # 屏蔽词 × 采集源自动同步（auto_words 是自动补进来的词，skip 是用户手动删掉、不再自动补的词）
+    _f["word_sync_on"] = bool(c.get("wordSyncEnabled", True))
+    _f["auto_words"] = [x for x in (c.get("autoBlockWords") or [])
+                        if isinstance(x, dict) and str(x.get("w") or "").strip()][-400:]
+    _f["word_sync_skip"] = [str(x).strip().lower() for x in (c.get("wordSyncSkip") or [])
+                            if str(x).strip()][-300:]
+    try:
+        _f["word_sync_last"] = float(c.get("wordSyncLast") or 0)
+    except Exception:
+        _f["word_sync_last"] = 0.0
     # 3035 全分类实例：屏蔽总开关/分类/标题改由配置文件手动控制
     # （默认按 config-open.json，通常全关＝全部放行）。不再无条件强制关闭。
     # 注意：聚合树保留全部细分类的逻辑由 OPEN_MODE 独立控制，与此处开关无关。
@@ -898,6 +914,12 @@ def save_config(c):
         "categoryFilterEnabled": bool(pick("categoryFilterEnabled", True)),
         "titleFilterEnabled": bool(pick("titleFilterEnabled", True)),
         "filterEnabled": bool(pick("filterEnabled", True)),
+        "strictEnabled": bool(pick("strictEnabled", True)),
+        "wordSyncEnabled": bool(pick("wordSyncEnabled", True)),
+        "autoBlockWords": [x for x in (pick("autoBlockWords", []) or [])
+                           if isinstance(x, dict) and str(x.get("w") or "").strip()][-400:],
+        "wordSyncSkip": [str(x).strip() for x in pick("wordSyncSkip", []) or [] if str(x).strip()][-300:],
+        "wordSyncLast": float(pick("wordSyncLast", 0) or 0),
         "searchAllSources": bool(pick("searchAllSources", True)),
         "searchLimit": max(0, min(50, int(pick("searchLimit", 0) or 0))),
         "pinyinSearchOn": bool(pick("pinyinSearchOn", True)),
@@ -953,6 +975,9 @@ def save_config(c):
         "sourceAutoSortScope": str(pick("sourceAutoSortScope", "all") or "all"),
         "sourceAutoSortFailLast": bool(pick("sourceAutoSortFailLast", True)),
     }
+    # 记录改动前的屏蔽状态：分类树需要按新规则重建（见下方）
+    _prev_flt = (bool(_f.get("filter_on", True)), bool(_f.get("cats_on", True)),
+                 list(_f.get("cats") or []))
     # 单文件 bind mount 不支持 rename，直接截断写入
     with open(CONFIG_PATH, "w", encoding="utf-8") as fp:
         json.dump(data, fp, ensure_ascii=False, indent=2)
@@ -972,6 +997,16 @@ def save_config(c):
             _agg["pool"].clear()
     except Exception:
         pass
+    # 屏蔽开关 / 分类词库变了：分类树还是按旧规则建的（3035 打开屏蔽后仍保留全量细分类），
+    # 必须后台重建一次才真正生效，否则用户会以为「开了也没过滤」。
+    _now_flt = (bool(_f.get("filter_on", True)), bool(_f.get("cats_on", True)),
+                list(_f.get("cats") or []))
+    if _prev_flt != _now_flt:
+        try:
+            threading.Thread(target=agg_build, kwargs={"force": True}, daemon=True).start()
+            print("[agg] 屏蔽规则变化，后台重建分类树", flush=True)
+        except Exception as e:
+            print("[agg] 重建分类树失败: %s" % str(e)[:60], flush=True)
     # 停用名单变了：立刻把停用源从聚合采集源（分类映射 + 分类树）里摘掉
     if "disabledSources" in c:
         try:
@@ -4444,6 +4479,12 @@ def _agg_is_adult(name):
     return any(w.upper() in up for w in AGG_SUB_ADULT)
 
 
+def _agg_filtering():
+    """本实例当前是否真的在做屏蔽：总开关 + 分类屏蔽都开。
+    不再用 OPEN_MODE 写死——3035 打开屏蔽后要与 3032 同规则生效。"""
+    return bool(_f.get("filter_on", True)) and bool(_f.get("cats_on", True))
+
+
 # 细分类名前缀（「动漫-黄漫」这类），全分类实例里剥掉，避免分类栏出现重复前缀
 AGG_NAME_PREFIX = re.compile(r"^(动漫|电影|电视剧|短剧|综艺|纪录片|动作|喜剧)\s*[-·_/|]\s*(.+)$")
 
@@ -4456,13 +4497,16 @@ def _agg_sub_ok(name, grp):
         return False
     if _agg_norm(nm) in AGG_GROUP_OF:
         return False
-    if len(nm) < 2 or len(nm) > (14 if OPEN_MODE else 8):
+    # 全分类实例（3035）只在「没开屏蔽」时放宽长度；一旦打开屏蔽就按过滤实例收紧
+    _lim = 14 if (OPEN_MODE and not _agg_filtering()) else 8
+    if len(nm) < 2 or len(nm) > _lim:
         return False
     if re.fullmatch(r"[\d\-\s\.]+", nm):
         return False
-    # 成人/灌水类细分类不进分类栏（这些源本来也会被屏蔽词拦截）；全分类实例反过来，全部保留
+    # 成人/灌水类细分类不进分类栏；是否剔除跟随本实例的屏蔽开关，
+    # 不再由 OPEN_MODE 写死（3035 打开「分类屏蔽」后同样剔除）
     up = nm.upper()
-    if not OPEN_MODE and any(w.upper() in up for w in AGG_SUB_ADULT):
+    if _agg_filtering() and any(w.upper() in up for w in AGG_SUB_ADULT):
         return False
     return True
 
@@ -4867,11 +4911,16 @@ def agg_cat_pool(tid, flt=None, force=False):
                     items.extend(part)
         if not fill_on:
             break
-    seen, named, fixed = {}, [], 0
+    seen, named, fixed, blocked = {}, [], 0, 0
     for v in items:
         if not isinstance(v, dict):
             continue
         if not src_on(item_src(v)):     # 抓取途中源被停用：结果同样丢弃
+            continue
+        # 内容屏蔽：以前只在单源中转 /cms 与搜索里过滤，聚合分类页直接放行，
+        # 导致 agg 模式下 3032/3035 都「开了屏蔽也过滤不了」。这里按分类名 + 片名再滤一次。
+        if bad_cat_item(v.get("type_name") or "") or bad_title(v.get("vod_name") or ""):
+            blocked += 1
             continue
         # 归属校验：某源把片标成别的产地/类型时，从本类剔除它的这条线路。
         # 只在明确互斥时剔除（证据不足一律保留，宁可漏纠不误伤）。
@@ -4898,9 +4947,9 @@ def agg_cat_pool(tid, flt=None, force=False):
         if len(_agg["pool"]) > 24:
             _agg["pool"].clear()
         _agg["pool"][ckey] = (time.time(), out)
-    print("[agg] 分类 %s%s 有效 %d 个源（试 %d）→ %d 条（归属纠偏剔除 %d）"
+    print("[agg] 分类 %s%s 有效 %d 个源（试 %d）→ %d 条（归属纠偏剔除 %d / 屏蔽剔除 %d）"
           % (tid, (" 「%s」" % " ".join("%s=%s" % (k, v) for k, v in flt.items())) if flt else "",
-             len(good), pos, len(out), fixed), flush=True)
+             len(good), pos, len(out), fixed, blocked), flush=True)
     # 细分类实测为空（映射到的源都没内容）时记下来，分类栏自动下架，别让用户点开空壳
     if not out and not is_top and not flt:
         with _agg["lock"]:
@@ -4960,6 +5009,19 @@ def agg_detail_page(ids_raw, ac="videolist"):
     except Exception as e:
         print("[agg] detail fail:", e, flush=True)
         out = {"code": 0, "msg": "详情获取失败", "list": [], "total": 0}
+    # 详情兜底过滤：客户端直接拿 id 请求时也不放行被屏蔽的片子
+    try:
+        lst = out.get("list") or []
+        kept = [v for v in lst if isinstance(v, dict)
+                and not bad_cat_item(v.get("type_name") or "")
+                and not bad_title(v.get("vod_name") or "")]
+        if len(kept) != len(lst):
+            out["list"] = kept
+            out["total"] = len(kept)
+            if not kept:
+                out["msg"] = "无数据"
+    except Exception:
+        pass
     return out
 
 
