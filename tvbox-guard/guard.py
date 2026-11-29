@@ -18,7 +18,7 @@ LUNA = os.environ.get("LUNA_BASE", "http://192.168.3.100:3030")
 SELF = os.environ.get("SELF_BASE", "http://192.168.3.100:3032")
 LISTEN_PORT = int(os.environ.get("GUARD_PORT", "3032"))
 CONFIG_PATH = os.environ.get("GUARD_CONFIG", "/app/config.json")
-ADMIN_VER = "v2.15"
+ADMIN_VER = "v2.16"
 START_TS = time.time()
 try:
     SELF_HOST = (urllib.parse.urlsplit(SELF).hostname or "").strip()
@@ -64,7 +64,7 @@ _f = {"cats": list(DEFAULT_CATS), "titles": list(DEFAULT_TITLES),
       "agg_auto_budget": 300, "agg_lazy": True,
       "sync_on": True, "img_on": True, "idle_min": 5, "ignore_dev": set(DEFAULT_IGNORE_DEVS),
       # 缓存容量与保留期：封面/TMDB/总容量都可调，配合每日自动清理防止占满磁盘
-      "img_max_mb": 256, "img_keep_days": 30, "tmdb_keep_days": 60,
+      "img_max_mb": 256, "img_keep_days": 30, "img_live_hours": 6, "tmdb_keep_days": 60,
       "cache_max_mb": 512, "cache_auto_clean": True,
       "sh_on": True, "sh_sec": 600, "sh_fail": 3, "sh_ok": 2, "sh_to": 10,
       "asort_on": False, "asort_mode": "avg", "asort_min": 2,
@@ -835,6 +835,8 @@ def apply_config(c):
     # 缓存容量与保留期（防止封面/TMDB 越攒越大、老文件长期占盘）
     _f["img_max_mb"] = max(32, min(4096, int(c.get("imageCacheMaxMB") or 256)))
     _f["img_keep_days"] = max(1, min(365, int(c.get("imageCacheKeepDays") or 30)))
+    # 连载剧封面刷新间隔（小时）：源地址不变但海报上的「更新至N集」会变，单独用短周期重抓
+    _f["img_live_hours"] = max(1, min(72, int(c.get("imageCacheLiveHours") or 6)))
     _f["tmdb_keep_days"] = max(1, min(365, int(c.get("tmdbCacheKeepDays") or 60)))
     _f["cache_max_mb"] = max(64, min(8192, int(c.get("cacheMaxMB") or 512)))
     _f["cache_auto_clean"] = bool(c.get("cacheAutoCleanEnabled", True))
@@ -959,6 +961,7 @@ def save_config(c):
         "imageCacheEnabled": bool(pick("imageCacheEnabled", True)),
         "imageCacheMaxMB": max(32, min(4096, int(pick("imageCacheMaxMB", 256) or 256))),
         "imageCacheKeepDays": max(1, min(365, int(pick("imageCacheKeepDays", 30) or 30))),
+        "imageCacheLiveHours": max(1, min(72, int(pick("imageCacheLiveHours", 6) or 6))),
         "tmdbCacheKeepDays": max(1, min(365, int(pick("tmdbCacheKeepDays", 60) or 60))),
         "cacheMaxMB": max(64, min(8192, int(pick("cacheMaxMB", 512) or 512))),
         "cacheAutoCleanEnabled": bool(pick("cacheAutoCleanEnabled", True)),
@@ -2636,6 +2639,29 @@ def img_ttl():
     return max(1, min(365, int(_f.get("img_keep_days") or 30))) * 86400
 
 
+def img_live_ttl():
+    """连载剧封面刷新间隔：海报上带「更新至N集」，源地址不变但图会换，
+    这类条目不用 20/30 天的大 TTL，按小时级重抓（可在「本地缓存」里改，1 ~ 72 小时）"""
+    return max(1, min(72, int(_f.get("img_live_hours") or 6))) * 3600
+
+
+LIVE_RE = re.compile(r"(更新至|更新到|更至|连载中?|更新中|第\s*\d+\s*[集话期])")
+DONE_RE = re.compile(r"(完结|已完|大结局|全\s*\d+\s*[集话期]|全集)")
+
+
+def item_live(v):
+    """这条是不是「还在更新」的剧：封面图会随集数变，需要短周期刷新"""
+    if not isinstance(v, dict):
+        return False
+    rem = str(v.get("vod_remarks") or "")
+    nm = str(v.get("vod_name") or "")
+    if DONE_RE.search(rem) or DONE_RE.search(nm):
+        return False
+    if LIVE_RE.search(rem):
+        return True
+    return bool(re.search(r"(更新至|更新到|更至)", nm))
+
+
 def img_budget():
     """封面缓存容量上限（可在「本地缓存」里改，32MB ~ 4GB）"""
     # 没配过就用环境变量 / 默认 256MB，兼容老部署
@@ -2681,22 +2707,22 @@ def _img_guess_ct(url):
     return "image/jpeg"
 
 
-def img_cached(url):
+def img_cached(url, ttl=None):
     fp = os.path.join(IMG_DIR, _img_key(url))
     try:
         st = os.stat(fp)
-        if st.st_size > 512 and time.time() - st.st_mtime < img_ttl():
+        if st.st_size > 512 and time.time() - st.st_mtime < (ttl or img_ttl()):
             return fp, st.st_size
     except OSError:
         pass
     return None, 0
 
 
-def ensure_img(url):
+def ensure_img(url, ttl=None):
     """确保本地有这张图，返回 (路径, content-type)；失败返回 (None, None)"""
     if img_fail_skip(url):          # 刚失败过的不再立刻重试，避免反复打上游
         return None, None
-    fp, _ = img_cached(url)
+    fp, _ = img_cached(url, ttl)
     if fp:
         return fp, _img_guess_ct(url)
     with _img_locks_guard:
@@ -2704,7 +2730,7 @@ def ensure_img(url):
         if lock is None:
             lock = _img_locks[url] = threading.Lock()
     with lock:
-        fp, _ = img_cached(url)
+        fp, _ = img_cached(url, ttl)
         if fp:
             return fp, _img_guess_ct(url)
         try:
@@ -2856,6 +2882,48 @@ def _clean_name(name):
     return s[:40]
 
 
+def _tmdb_peer_files():
+    """同容器里另一实例的 tmdb.json（3032 cache/ ↔ 3035 cache-open/）。
+    两端口用的是同一批采集源，海报查询结果没必要各查一遍 → 读写时互通有无。"""
+    out = []
+    try:
+        base = os.path.dirname(os.path.abspath(CACHE_DIR).rstrip("/"))
+        for n in os.listdir(base):
+            p = os.path.join(base, n, "tmdb.json")
+            if os.path.abspath(p) != os.path.abspath(TMDB_FILE) and os.path.isfile(p):
+                out.append(p)
+    except Exception:
+        return out
+    return out
+
+
+def _tmdb_merge_file(path):
+    """把另一实例的记录并进来：同 key 取 ts 更新的那条，返回新增/更新条数"""
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+    except Exception:
+        return 0
+    if not isinstance(d, dict):
+        return 0
+    n = 0
+    max_age = max(tmdb_ttl(), TMDB_MISS_TTL)
+    now = time.time()
+    with _tmdb["lock"]:
+        for k, v in d.items():
+            if not isinstance(v, dict):
+                continue
+            if now - float(v.get("ts") or 0) > max_age:   # 对方也过期的记录不再搬过来
+                continue
+            cur = _tmdb["map"].get(k)
+            if not isinstance(cur, dict) or float(v.get("ts") or 0) > float(cur.get("ts") or 0):
+                _tmdb["map"][k] = v
+                n += 1
+        if n:
+            _tmdb["dirty"] = True
+    return n
+
+
 def tmdb_load():
     try:
         with open(TMDB_FILE, encoding="utf-8") as f:
@@ -2867,6 +2935,12 @@ def tmdb_load():
         pass
     except Exception as e:
         print("[tmdb] load fail:", e, flush=True)
+    try:
+        add = sum(_tmdb_merge_file(p) for p in _tmdb_peer_files())
+        if add:
+            print("[tmdb] merged %d entries from peer instance" % add, flush=True)
+    except Exception as e:
+        print("[tmdb] merge peer fail:", e, flush=True)
 
 
 def tmdb_save(force=False):
@@ -2875,6 +2949,13 @@ def tmdb_save(force=False):
             return
         if not force and time.time() - float(_tmdb["ts"] or 0) < 20:
             return
+    # 写盘前先并入另一实例的新结果，两边文件自然趋于一致
+    try:
+        for p in _tmdb_peer_files():
+            _tmdb_merge_file(p)
+    except Exception:
+        pass
+    with _tmdb["lock"]:
         _tmdb["dirty"] = False
         _tmdb["ts"] = time.time()
         data = dict(_tmdb["map"])
@@ -2912,11 +2993,22 @@ def _tmdb_api(path, **kw):
     return json.loads(urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore"))
 
 
-def _tmdb_hit_cached(name, year=""):
+def _tmdb_key(name, year="", skey=""):
+    """TMDB 记录键：清洗片名 + 年份 + 来源 key。
+    3032/3035 用的是同一批采集源，但不同源对「同名不同片」的标注（年份、副标题）常有差异，
+    键里带上来源 key 后各源各存各的海报，不会再互相串图。"""
     nm = _clean_name(name)
     if not nm:
+        return ""
+    k = nm + ("@" + str(year)[:4] if year else "")
+    skey = re.sub(r"[^0-9A-Za-z_\-]", "", str(skey or ""))[:32]
+    return (k + "#" + skey) if skey else k
+
+
+def _tmdb_hit_cached(name, year="", skey=""):
+    key = _tmdb_key(name, year, skey)
+    if not key:
         return True
-    key = nm + ("@" + str(year)[:4] if year else "")
     with _tmdb["lock"]:
         e = _tmdb["map"].get(key)
     if not isinstance(e, dict):
@@ -2925,7 +3017,7 @@ def _tmdb_hit_cached(name, year=""):
     return time.time() - float(e.get("ts") or 0) < ttl
 
 
-def tmdb_poster(name, year=""):
+def tmdb_poster(name, year="", skey=""):
     """按片名查 TMDB 海报，返回完整图片地址；查不到返回空串（结果落盘，失败短缓存）"""
     if not TMDB_TOKEN or not _f.get("tmdb_on", True):
         return ""
@@ -2936,7 +3028,7 @@ def tmdb_poster(name, year=""):
         m = re.search(r"(19|20)\d{2}", str(name))
         if m and re.search(r"[^\d\s]", str(name)):
             year = m.group(0)
-    key = nm + ("@" + str(year)[:4] if year else "")
+    key = _tmdb_key(nm, year, skey)
     now = time.time()
     cached = None
     with _tmdb["lock"]:
@@ -3023,12 +3115,16 @@ def img_clear():
     return n, freed
 
 
-def proxify_pic(u, name="", year=""):
+def proxify_pic(u, name="", year="", skey="", live=False):
     if not _f.get("tmdb_on", True):
         name = ""
     extra = ""
+    if skey:                                   # 来源 key：TMDB 结果按源隔离，防同名串图
+        extra += "&s=" + urllib.parse.quote(str(skey)[:32], safe="")
+    if live:                                   # 连载剧：海报带「更新至N集」，按小时级刷新
+        extra += "&live=1"
     if name:
-        extra = "&n=" + urllib.parse.quote(str(name)[:60], safe="")
+        extra += "&n=" + urllib.parse.quote(str(name)[:60], safe="")
         if year:
             extra += "&y=" + urllib.parse.quote(str(year)[:4], safe="")
     if not _f.get("img_on", True):
@@ -3072,21 +3168,22 @@ def abs_pic(u, base=""):
     return origin + (u if u.startswith("/") else "/" + u)
 
 
-def proxify_item(v, base=""):
+def proxify_item(v, base="", skey=""):
     name = v.get("vod_name") or ""
     year = v.get("vod_year") or ""
+    live = item_live(v)
     for k in ("vod_pic", "vod_pic_thumb", "vod_pic_slide", "vod_pic_screenshot"):
         val = v.get(k)
         if not val or not isinstance(val, str):
             continue
-        parts = [proxify_pic(abs_pic(x, base), name, year) for x in val.split("$$")]
+        parts = [proxify_pic(abs_pic(x, base), name, year, skey, live) for x in val.split("$$")]
         v[k] = "$$".join([p for p in parts if p])
     if not v.get("vod_pic") and name and _f.get("tmdb_on", True):
-        v["vod_pic"] = proxify_pic("", name, year)
+        v["vod_pic"] = proxify_pic("", name, year, skey, live)
 
 
 def _pics_from_payload(raw):
-    """返回 [(原图地址, 片名, 年份)]，地址可能为空（交给 TMDB 兜底）"""
+    """返回 [(原图地址, 片名, 年份, 是否连载)]，地址可能为空（交给 TMDB 兜底）"""
     out = []
     try:
         d = json.loads(raw)
@@ -3097,6 +3194,7 @@ def _pics_from_payload(raw):
             continue
         name = v.get("vod_name") or ""
         pic = v.get("vod_pic") or ""
+        live = item_live(v) or ("live=1" in str(pic))
         if isinstance(pic, str) and pic.startswith(SELF):
             try:
                 qs = urllib.parse.parse_qs(urllib.parse.urlsplit(pic).query)
@@ -3106,7 +3204,7 @@ def _pics_from_payload(raw):
         if not (isinstance(pic, str) and pic.startswith("http")):
             pic = ""
         if pic or name:
-            out.append((pic, name, str(v.get("vod_year") or "")))
+            out.append((pic, name, str(v.get("vod_year") or ""), live))
     return out
 
 
@@ -3134,20 +3232,20 @@ def warm_images(keys, ncat=6):
                 lists = list(ex.map(getp, pages))
             items, seen = [], set()
             for sub in lists:
-                for u, n, y in sub:
+                for u, n, y, lv in sub:
                     kk = u or ("\x00" + str(n))
                     if kk in seen:
                         continue
                     seen.add(kk)
-                    items.append((u, n, y))
+                    items.append((u, n, y, lv))
             if not items:
                 continue
 
             def need(t):
-                u, n, y = t
+                u, n, y, lv = t
                 if u:
-                    return not img_cached(u)[0]
-                return bool(n) and not _tmdb_hit_cached(n, y)
+                    return not img_cached(u, img_live_ttl() if lv else None)[0]
+                return bool(n) and not _tmdb_hit_cached(n, y, k)
 
             todo = [t for t in items if need(t)]
             tmdb_only = [t for t in todo if not t[0]][:TMDB_WARM_MAX] if _f.get("tmdb_on", True) else []
@@ -3157,8 +3255,11 @@ def warm_images(keys, ncat=6):
                 todo = [t for t in todo if t[0]]
 
             def warm_one(t):
-                u, n, y = t
+                u, n, y, lv = t
                 q = "u=" + urllib.parse.quote(u, safe="")
+                q += "&s=" + urllib.parse.quote(str(k)[:32], safe="")
+                if lv:
+                    q += "&live=1"
                 if n:
                     q += "&n=" + urllib.parse.quote(str(n)[:60], safe="")
                 if y:
@@ -4117,7 +4218,7 @@ def merge_search(base_key, query, targets=None, limit=None, min_targets=2, cap=8
                 break
             seen[nm] = seen.get(nm, 0) + 1
             v["vod_id"] = _agg_id_pack(k, v.get("vod_id"))
-            proxify_item(v, (srcs.get(k) or {}).get("api") or "")
+            proxify_item(v, (srcs.get(k) or {}).get("api") or "", k)
             items.append(v)
             hit += 1
             added += 1
@@ -4208,7 +4309,7 @@ def merge_detail(query, ids_raw, timeout=25):
                 bump("title", 1)
                 continue
             v["vod_id"] = _agg_id_pack(k, v.get("vod_id"))
-            proxify_item(v, (srcs.get(k) or {}).get("api") or "")
+            proxify_item(v, (srcs.get(k) or {}).get("api") or "", k)
             items.append(v)
     # 同剧多源合并成一条，线路按 直链优先+测速 排序（详情是真正播放入口，值得探测）
     items = _merge_items(items, do_probe=True)
@@ -5511,7 +5612,7 @@ def cms_build(key, query, meta, cacheable=True, timeout=15):
             data["list"] = kept2
             for v in data["list"]:
                 if isinstance(v, dict):
-                    proxify_item(v, meta.get("api") or "")
+                    proxify_item(v, meta.get("api") or "", key)
     out = json.dumps(data, ensure_ascii=False).encode()
     cms_store(ck, out, "application/json; charset=utf-8", cacheable)
     return out, "application/json; charset=utf-8"
@@ -5614,6 +5715,7 @@ class Handler(BaseHTTPRequestHandler):
                                    "imgMB": round(img_stats()["b"] / 1048576.0, 1),
                                    "imageCacheMaxMB": int(_f.get("img_max_mb") or 256),
                                    "imageCacheKeepDays": int(_f.get("img_keep_days") or 30),
+                                   "imageCacheLiveHours": int(_f.get("img_live_hours") or 6),
                                    "tmdbCacheKeepDays": int(_f.get("tmdb_keep_days") or 60),
                                    "cacheMaxMB": int(_f.get("cache_max_mb") or 512),
                                    "cacheAutoCleanEnabled": bool(_f.get("cache_auto_clean", True)),
@@ -5633,6 +5735,7 @@ class Handler(BaseHTTPRequestHandler):
                                    "maxMB": int(_f.get("cache_max_mb") or 512),
                                    "imgMaxMB": int(_f.get("img_max_mb") or 256),
                                    "imgKeepDays": int(_f.get("img_keep_days") or 30),
+                                   "imgLiveHours": int(_f.get("img_live_hours") or 6),
                                    "tmdbKeepDays": int(_f.get("tmdb_keep_days") or 60),
                                    "autoClean": bool(_f.get("cache_auto_clean", True)),
                                    "hk": dict(CACHE_HK)})
@@ -5954,6 +6057,7 @@ class Handler(BaseHTTPRequestHandler):
                                    "ignoreDevices": sorted(_f.get("ignore_dev") or []),
                                    "imageCacheMaxMB": int(_f.get("img_max_mb") or 256),
                                    "imageCacheKeepDays": int(_f.get("img_keep_days") or 30),
+                                   "imageCacheLiveHours": int(_f.get("img_live_hours") or 6),
                                    "tmdbCacheKeepDays": int(_f.get("tmdb_keep_days") or 60),
                                    "cacheMaxMB": int(_f.get("cache_max_mb") or 512),
                                    "cacheAutoCleanEnabled": bool(_f.get("cache_auto_clean", True)),
@@ -6347,12 +6451,15 @@ class Handler(BaseHTTPRequestHandler):
         url = (qs.get("u") or [""])[0].strip()
         name = (qs.get("n") or [""])[0].strip()
         year = (qs.get("y") or [""])[0].strip()
+        skey = (qs.get("s") or [""])[0].strip()
+        live = (qs.get("live") or [""])[0].lower() in ("1", "true", "yes")
+        ttl = img_live_ttl() if live else None   # 连载剧封面：按小时级刷新，源地址不变也能换掉旧集数
         ok = url.startswith("http://") or url.startswith("https://")
         if not _f.get("img_on", True):
             # 封面缓存关闭：不下载不落盘，直接 302 回源；无原图时才问一次 TMDB
             tgt = url if ok else ""
             if not tgt and name and _f.get("tmdb_on", True):
-                tgt = tmdb_poster(name, year)
+                tgt = tmdb_poster(name, year, skey)
             if tgt:
                 self.send_response(302)
                 self.send_header("Location", tgt)
@@ -6362,13 +6469,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "no image"}, 404)
         fp = ct = None
         if ok:
-            fp, _sz = img_cached(url)
+            fp, _sz = img_cached(url, ttl)
             if fp:
                 ct = _img_guess_ct(url)
             else:
-                fp, ct = ensure_img(url)
+                fp, ct = ensure_img(url, ttl)
         if not fp and name and _f.get("tmdb_on", True):
-            turl = tmdb_poster(name, year)
+            turl = tmdb_poster(name, year, skey)
             if turl:
                 fp, _sz = img_cached(turl)
                 ct = _img_guess_ct(turl) if fp else None
@@ -6391,7 +6498,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", ct or "image/jpeg")
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "public, max-age=604800, immutable")
+        # 连载剧封面会变：客户端只给 30 分钟缓存，避免机顶盒自己把旧「更新至N集」长期缓存
+        self.send_header("Cache-Control",
+                         "public, max-age=1800, must-revalidate" if live
+                         else "public, max-age=604800, immutable")
         self.end_headers()
         try:
             self.wfile.write(data)
@@ -6633,7 +6743,7 @@ class Handler(BaseHTTPRequestHandler):
 # 只动「可以重建的缓存」：配置、统计、设备、流量、采集计划都不在这里，
 # 它们各自有专门的清零按钮，避免用户清缓存时误删配置。
 CACHE_DEFS = [
-    ("tmdb", "TMDB 海报查询结果", "按片名缓存的海报地址，命中过就不再请求 TMDB。清完下次补图会重新查询 TMDB（已下载到 NAS 的封面图不受影响）"),
+    ("tmdb", "TMDB 海报查询结果", "按「片名 + 年份 + 来源」缓存的海报地址，命中过就不再请求 TMDB，同名不同片不会互相串图；两端口共用同一批源，结果会自动互通。清完下次补图会重新查询 TMDB（已下载到 NAS 的封面图不受影响）"),
     ("img", "封面图片缓存", "网关抓到 NAS 的封面原图。清完下次浏览会重新下载，只影响加载速度，不影响内容"),
     ("cfg", "订阅配置缓存", "从 LunaTV 拉到的 TVBox 订阅配置。清完下次请求会重新构建，构建期间机顶盒仍可用旧数据等待"),
     ("agg", "聚合分类树 / 分类页", "自建聚合源的分类树与合并后的分类页内容。清完会自动重建，重建期间新分类可能暂时为空"),

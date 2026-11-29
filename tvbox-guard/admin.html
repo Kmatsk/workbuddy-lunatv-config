@@ -261,7 +261,7 @@ td .op.warn:hover{background:#3a2226;color:#ff8c8c}
     <button data-p="cache">缓存管理</button>
     <button data-p="logo">LOGO 设置</button>
   </nav>
-  <div class="sidefoot">端口 <b id="ftPort">—</b> · <span id="ftName">局域网管理</span><br><span id="version">v2.15</span></div>
+  <div class="sidefoot">端口 <b id="ftPort">—</b> · <span id="ftName">局域网管理</span><br><span id="version">v2.16</span></div>
 </aside>
 
 <main>
@@ -1121,7 +1121,8 @@ td .op.warn:hover{background:#3a2226;color:#ff8c8c}
       <h2>本地缓存 <small>哪一项想重来就单独清，清完下次访问自动重建</small></h2>
       <div class="muted" style="margin:0 0 10px;line-height:1.9">
         这里只清「缓存」：屏蔽词、片源开关与排序、统计、设备、流量、采集计划都不会动，也不会删掉任何分类设置。<br>
-        清缓存的作用是让网关重新去源站 / TMDB 取一次最新数据 —— 比如源站改过分类或换了封面、TMDB 查错/漏查时用。
+        清缓存的作用是让网关重新去源站 / TMDB 取一次最新数据 —— 比如源站改过分类或换了封面、TMDB 查错/漏查时用。<br>
+        连载剧的封面（海报上带「更新至 N 集」）不用清缓存，按下面「连载剧封面刷新间隔」自动换新。
       </div>
       <div class="field">
         <div><div class="t">缓存总容量上限</div><div class="d">所有可重建缓存加起来超过这个值，每天巡检时按「最久没写入」整项清理，降到 90% 为止（64 ~ 8192 MB）</div></div>
@@ -1134,6 +1135,10 @@ td .op.warn:hover{background:#3a2226;color:#ff8c8c}
       <div class="field">
         <div><div class="t">封面保留天数</div><div class="d">超过这个天数的封面图直接删掉，下次浏览再重新下载，避免老旧图长期占盘（1 ~ 365 天）</div></div>
         <div class="ctl"><input type="number" class="num" id="imgKeepDays" min="1" max="365" step="1"><span class="muted">天</span></div>
+      </div>
+      <div class="field">
+        <div><div class="t">连载剧封面刷新间隔</div><div class="d">正在更新的剧，海报上常带「更新至 N 集」，但源站图片地址不变、图会换。开了这个后这类封面按「小时」重抓，其它影片仍按上面的天数走（1 ~ 72 小时）</div></div>
+        <div class="ctl"><input type="number" class="num" id="imgLiveHours" min="1" max="72" step="1"><span class="muted">小时</span></div>
       </div>
       <div class="field">
         <div><div class="t">TMDB 结果保留天数</div><div class="d">片名 → 海报的查询结果留多久，过期后重新查 TMDB；TMDB 查不到的记录固定 12 小时重试（1 ~ 365 天）</div></div>
@@ -1271,7 +1276,7 @@ async function loadStatus(){
   }
   $('s-img').textContent=(st.imgMB??0);
   ADULT=!!st.adultMode; applyAdultMode();
-  if($('version')) $('version').textContent=(INST&&INST.version)||st.version||'v2.15';
+  if($('version')) $('version').textContent=(INST&&INST.version)||st.version||'v2.16';
   $('pillText').textContent='运行中 · '+(st.sourcesEnabled??st.sources)+'/'+st.sources+' 源启用';
   const off=[];
   if(st.filterOn===false) off.push('屏蔽已关闭');
@@ -1329,6 +1334,7 @@ async function loadCache(){
   if($('cacheMaxMB')) $('cacheMaxMB').value=j.maxMB||512;
   if($('imgMaxMB')) $('imgMaxMB').value=j.imgMaxMB||256;
   if($('imgKeepDays')) $('imgKeepDays').value=j.imgKeepDays||30;
+  if($('imgLiveHours')) $('imgLiveHours').value=j.imgLiveHours||6;
   if($('tmdbKeepDays')) $('tmdbKeepDays').value=j.tmdbKeepDays||60;
   if($('cacheAutoClean')) $('cacheAutoClean').checked=j.autoClean!==false;
   if($('hkInfo')){
@@ -1342,6 +1348,7 @@ async function saveCacheCfg(){
   const body={cacheMaxMB:Math.max(64,Math.min(8192,+$('cacheMaxMB').value||512)),
     imageCacheMaxMB:Math.max(32,Math.min(4096,+$('imgMaxMB').value||256)),
     imageCacheKeepDays:Math.max(1,Math.min(365,+$('imgKeepDays').value||30)),
+    imageCacheLiveHours:Math.max(1,Math.min(72,+$('imgLiveHours').value||6)),
     tmdbCacheKeepDays:Math.max(1,Math.min(365,+$('tmdbKeepDays').value||60)),
     cacheAutoCleanEnabled:!!$('cacheAutoClean').checked};
   const j=await api('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
