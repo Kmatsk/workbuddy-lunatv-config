@@ -18,7 +18,7 @@ LUNA = os.environ.get("LUNA_BASE", "http://192.168.3.100:3030")
 SELF = os.environ.get("SELF_BASE", "http://192.168.3.100:3032")
 LISTEN_PORT = int(os.environ.get("GUARD_PORT", "3032"))
 CONFIG_PATH = os.environ.get("GUARD_CONFIG", "/app/config.json")
-ADMIN_VER = "v2.26"
+ADMIN_VER = "v2.28"
 START_TS = time.time()
 try:
     SELF_HOST = (urllib.parse.urlsplit(SELF).hostname or "").strip()

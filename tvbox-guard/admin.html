@@ -272,7 +272,7 @@ td .op.warn:hover{background:#3a2226;color:#ff8c8c}
     <button data-p="cache">缓存管理</button>
     <button data-p="logo">LOGO 设置</button>
   </nav>
-  <div class="sidefoot">端口 <b id="ftPort">—</b> · <span id="ftName">局域网管理</span><br><span id="version">v2.26</span></div>
+  <div class="sidefoot">端口 <b id="ftPort">—</b> · <span id="ftName">局域网管理</span><br><span id="version">v2.28</span></div>
 </aside>
 
 <main>
@@ -497,7 +497,7 @@ td .op.warn:hover{background:#3a2226;color:#ff8c8c}
       </div>
     </div>
     <div class="card" id="lexCard">
-      <h2>未成年保护词库 <small id="lexHint">订阅 GitHub 开源词库 · 自动更新 · 只读</small></h2>
+      <h2>未成年保护词库 <small id="lexHint">订阅 GitHub 开源词库 · 改动即时保存 · 只读</small></h2>
       <div class="field">
         <div><div class="t">参与三层过滤</div><div class="d">订阅「色情 / 色情类型 / 暴恐 / 涉枪涉爆」四类开源词库，编译成<b>只读词表</b>，和手工词库一起参与分类 / 标题 / 详情判定；只读词表不写进你的词库，也不会被「屏蔽词自动同步」搬来搬去</div></div>
         <div class="ctl"><label class="switch"><input type="checkbox" id="lexOn" onchange="lexToggle('on')"><i></i></label></div>
@@ -1392,7 +1392,7 @@ async function loadStatus(){
   }
   $('s-img').textContent=(st.imgMB??0);
   ADULT=!!st.adultMode; applyAdultMode();
-  if($('version')) $('version').textContent=(INST&&INST.version)||st.version||'v2.26';
+  if($('version')) $('version').textContent=(INST&&INST.version)||st.version||'v2.28';
   $('pillText').textContent='运行中 · '+(st.sourcesEnabled??st.sources)+'/'+st.sources+' 源启用';
   const off=[];
   if(st.filterOn===false) off.push('屏蔽已关闭');
@@ -1912,8 +1912,8 @@ function renderLex(){
   if($('lex-eff')) $('lex-eff').textContent=LEX.effective||0;
   if($('lex-skip')) $('lex-skip').textContent=(LEX.skipped||0);
   if($('lex-hits')) $('lex-hits').textContent=(LEX.hits||0);
-  if($('lexHint')) $('lexHint').textContent=on?'订阅 GitHub 开源词库 · 自动更新 · 只读':'已关闭 · 订阅词库不参与任何过滤';
-  if($('lexInfo')&&!LEX.busy) $('lexInfo').textContent=on?'开关与间隔改动即时保存 · 手动检查会立刻联网比对一次':'订阅词库已关闭，仅手工词库生效';
+  if($('lexHint')) $('lexHint').textContent=on?'订阅 GitHub 开源词库 · 改动即时保存 · 只读':'已关闭 · 订阅词库不参与任何过滤';
+  if($('lexInfo')&&!LEX.busy) $('lexInfo').textContent=on?'✓ 开关 / 间隔 / 排除改完即时保存并生效，没有单独的保存按钮':'订阅词库已关闭，仅手工词库生效';
   const m=$('lexMeta');
   if(m){
     if(!LEX.ver&&!LEX.count){
@@ -1954,7 +1954,7 @@ function renderLex(){
   const lg=$('lexLog');
   if(lg){
     const lines=(LEX.log||[]).slice(-4).map(x=>esc(x.text)).join('<br>');
-    lg.innerHTML='订阅词库只做「过滤判定」，不会写进你的词库；命中会计入上面的「本次运行命中」，重启后归零。'
+    lg.innerHTML='本卡片<b>没有保存按钮</b>：开关、间隔、排除词都是拨完/选完/加完立刻写入配置并生效。<br>订阅词库只做「过滤判定」，不会写进你的词库；命中会计入上面的「本次运行命中」，重启后归零。'
       +(lines?'<br><span class="muted">'+lines+'</span>':'');
   }
 }
@@ -1973,7 +1973,11 @@ async function lexPost(body){
   const j=await api('/api/lex',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})}).catch(()=>null);
   LEX.busy=false;
   if($('lexUpBtn')){$('lexUpBtn').disabled=false; $('lexUpBtn').textContent='立即检查更新';}
-  if(j&&j.ok){LEX=j; renderLex();}
+  if(j&&j.ok){
+    LEX=j; renderLex();
+    if(n!=='update'&&$('lexInfo')) $('lexInfo').textContent='✓ 已保存并生效 · '
+      +new Date().toLocaleTimeString('zh-CN',{hour12:false})+'（无需再点保存）';
+  }
   return j;
 }
 async function lexToggle(kind){
