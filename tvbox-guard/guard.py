@@ -18,7 +18,7 @@ LUNA = os.environ.get("LUNA_BASE", "http://192.168.3.100:3030")
 SELF = os.environ.get("SELF_BASE", "http://192.168.3.100:3032")
 LISTEN_PORT = int(os.environ.get("GUARD_PORT", "3032"))
 CONFIG_PATH = os.environ.get("GUARD_CONFIG", "/app/config.json")
-ADMIN_VER = "v2.28"
+ADMIN_VER = "v2.32"
 START_TS = time.time()
 try:
     SELF_HOST = (urllib.parse.urlsplit(SELF).hostname or "").strip()
@@ -59,6 +59,8 @@ _f = {"cats": list(DEFAULT_CATS), "titles": list(DEFAULT_TITLES),
       # TVBOX 下发模式：all=全部普通源 / agg=只下发聚合源 / agg_n=聚合源+前 N 个普通源
       "tvbox_mode": "all", "tvbox_extra": 5,
       "agg_cat_off": set(), "agg_cat_order": [],
+      # 分类树会随采集源更新重建：记录「见过的分类名」（只做统计，不隐藏新分类）
+      "agg_cat_known": set(),
       "agg_home": "", "agg_page": 20, "agg_top_pg": 1, "agg_sub_pg": 1, "agg_sub_src": 12,
       "agg_fill": True, "agg_fill_max": 20,
       # 采集调度：定时/间隔预采集，采完即停；客户端触发采集可单独关
@@ -810,6 +812,7 @@ def apply_config(c):
     _f["agg_tvsub"] = bool(c.get("aggTvSubs", False))
     _f["agg_cat_off"] = {str(x).strip() for x in (c.get("aggCatOff") or []) if str(x).strip()}
     _f["agg_cat_order"] = [str(x).strip() for x in (c.get("aggCatOrder") or []) if str(x).strip()]
+    _f["agg_cat_known"] = {str(x).strip() for x in (c.get("aggCatKnown") or []) if str(x).strip()}
     _f["agg_home"] = str(c.get("aggHomeCat") or "").strip()
     _f["agg_page"] = max(10, min(60, int(c.get("aggPageSize") or 20)))
     _f["agg_top_pg"] = max(1, min(5, int(c.get("aggTopPages") or 1)))
@@ -948,6 +951,7 @@ def save_config(c):
         "aggTvSubs": bool(pick("aggTvSubs", False)),
         "aggCatOff": [str(x).strip() for x in pick("aggCatOff", []) or [] if str(x).strip()],
         "aggCatOrder": [str(x).strip() for x in pick("aggCatOrder", []) or [] if str(x).strip()],
+        "aggCatKnown": [str(x).strip() for x in pick("aggCatKnown", []) or [] if str(x).strip()],
         "aggHomeCat": str(pick("aggHomeCat", "") or "").strip(),
         "aggPageSize": max(10, min(60, int(pick("aggPageSize", 20) or 20))),
         "aggTopPages": max(1, min(5, int(pick("aggTopPages", 1) or 1))),
@@ -5516,6 +5520,41 @@ def agg_build(force=False):
     agg_ids_save()
     print("[agg] 分类树就绪: %d 个（大分类 %d / 细分类 %d）/ 来自 %d 个源"
           % (len(cats), len(_agg["top"]), len(cats) - len(_agg["top"]), len(keys)), flush=True)
+    agg_new_cat_guard()
+
+
+def agg_new_cat_guard():
+    """分类树更新后，把新出现的分类记录进「已见名单」。
+
+    用户 2026-11-30 明确：**新出现的大分类和细分类都不隐藏**。
+      · 新大分类：直接显示（和普通分类一样，可在分类管理里手动关）
+      · 新细分类：跟随它的大分类——大分类开着就显示，大分类关着就跟着关；
+        不给细分类单独写隐藏名单，免得大分类重新打开后细分类还是关着
+    这里只负责记住名字（用于统计和排查），不再改动显隐。"""
+    try:
+        cats = [c for c in (_agg.get("cats") or []) if str(c.get("type_name") or "").strip()]
+    except Exception:
+        return
+    if not cats:
+        return
+    names = {str(c.get("type_name") or "").strip() for c in cats}
+    known = {str(x).strip() for x in (_f.get("agg_cat_known") or set()) if str(x).strip()}
+    if not known:      # 首次启用：把现有分类记为已见
+        try:
+            save_config({"aggCatKnown": sorted(names)})
+            print("[agg] 首次记录 %d 个分类为已见" % len(names), flush=True)
+        except Exception as e:
+            print("[agg] 记录分类名单失败: %s" % str(e)[:60], flush=True)
+        return
+    fresh = sorted(names - known)
+    if not fresh:
+        return
+    try:
+        save_config({"aggCatKnown": sorted(known | names)})
+        print("[agg] 分类树新增 %d 个：%s（按默认显示 / 跟随大分类）"
+              % (len(fresh), "、".join(fresh[:8])), flush=True)
+    except Exception as e:
+        print("[agg] 记录新分类失败: %s" % str(e)[:60], flush=True)
 
 
 def agg_resolve_tid(v):
@@ -6661,13 +6700,17 @@ class Handler(BaseHTTPRequestHandler):
                     groups.append({"name": c["type_name"], "tid": str(c["type_id"]),
                                    "on": c["type_name"] not in off,
                                    "srcN": len(agg_map_on(str(c["type_id"]))),
+                                   # 已隐藏的细分类即使当前没有可用源也照旧列出，否则它会在下次保存时被
+                                   # 页面「看不见 = 没有勾选」而丢掉隐藏状态，分类树一更新就又冒出来
                                    "subs": [{"name": x["type_name"], "tid": str(x["type_id"]),
                                              "on": x["type_name"] not in off,
                                              "srcN": len(agg_map_on(str(x["type_id"])))}
-                                            for x in subs if agg_map_on(str(x["type_id"]))]})
+                                            for x in subs
+                                            if agg_map_on(str(x["type_id"])) or x["type_name"] in off]})
                 return self._json({"ok": True, "groups": groups,
                                    "order": list(_f.get("agg_cat_order") or []),
-                                   "off": sorted(off)})
+                                   "off": sorted(off),
+                                   "known": len(_f.get("agg_cat_known") or set())})
             if p.path == "/api/agg/test":
                 return self.handle_agg_test((qs.get("q") or [""])[0])
             if p.path == "/api/agg/collect":
@@ -6906,6 +6949,15 @@ class Handler(BaseHTTPRequestHandler):
                 threading.Thread(target=agg_build, kwargs={"force": True}, daemon=True).start()
                 return self._json({"ok": True})
             if p.path == "/api/agg/cats":
+                # 分类树会随采集源变化重建：页面只能控制「它渲染出来的那些分类」，
+                # 暂时不在树里的分类（源刚停用 / 树正在重建）不能因为一次保存就丢掉隐藏状态，
+                # 否则分类树一更新它们又变回显示 → 机顶盒分类栏里「关掉的分类又回来了」。
+                names = {str(x).strip() for x in (body.get("aggCatOrder") or []) if str(x).strip()}
+                if "aggCatOff" in body:
+                    new_off = {str(x).strip() for x in (body.get("aggCatOff") or []) if str(x).strip()}
+                    keep = {n for n in (_f.get("agg_cat_off") or set()) if n not in names}
+                    body = dict(body)
+                    body["aggCatOff"] = sorted(new_off | keep)
                 save_config(body)
                 return self._json({"ok": True,
                                    "off": sorted(_f.get("agg_cat_off") or set()),

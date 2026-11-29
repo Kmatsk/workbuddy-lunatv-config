@@ -272,7 +272,7 @@ td .op.warn:hover{background:#3a2226;color:#ff8c8c}
     <button data-p="cache">缓存管理</button>
     <button data-p="logo">LOGO 设置</button>
   </nav>
-  <div class="sidefoot">端口 <b id="ftPort">—</b> · <span id="ftName">局域网管理</span><br><span id="version">v2.28</span></div>
+  <div class="sidefoot">端口 <b id="ftPort">—</b> · <span id="ftName">局域网管理</span><br><span id="version">v2.32</span></div>
 </aside>
 
 <main>
@@ -1044,6 +1044,9 @@ td .op.warn:hover{background:#3a2226;color:#ff8c8c}
       <div class="muted" style="margin:0 0 12px;line-height:1.9">
         勾选 = 显示在分类栏；去掉勾选 = 隐藏（机顶盒和 LunaTV 的分类表都不再返回它）。关掉大分类会连同下面的细分类一起隐藏。<br>
         拖动 ⠿⠿ 可调整顺序，细分类可以跨大分类移动；顺序同时影响分类栏和筛选条里「类型」的排列。<br>
+        关掉的分类会按<b>名字</b>记住：采集源更新、分类树重建后依然保持隐藏，不会自己变回显示。<br>
+        采集源更新后<b>新出现的分类不会隐藏</b>：新大分类直接显示，新细分类跟随大分类（大分类开着就显示，关着就跟着关）。<br>
+        <b>细分类跟随大分类</b>：大分类关掉时它下面所有细分类一起关闭（灰掉、不能单独打开），机顶盒里也不再出现；大分类重新打开后细分类回到各自上次的开关状态。<br>
       </div>
       <div class="muted" style="margin-bottom:8px;font-weight:700;color:var(--fg)">分类显隐与排序</div>
       <div id="catlist" class="srcs"></div>
@@ -1392,7 +1395,7 @@ async function loadStatus(){
   }
   $('s-img').textContent=(st.imgMB??0);
   ADULT=!!st.adultMode; applyAdultMode();
-  if($('version')) $('version').textContent=(INST&&INST.version)||st.version||'v2.28';
+  if($('version')) $('version').textContent=(INST&&INST.version)||st.version||'v2.32';
   $('pillText').textContent='运行中 · '+(st.sourcesEnabled??st.sources)+'/'+st.sources+' 源启用';
   const off=[];
   if(st.filterOn===false) off.push('屏蔽已关闭');
@@ -3031,9 +3034,14 @@ async function loadAggCats(){
   CATS=j.groups||[];
   renderCats();
   const on=CATS.filter(g=>g.on).length;
-  const subOn=CATS.reduce((n,g)=>n+g.subs.filter(s=>s.on).length,0);
+  const subOn=CATS.reduce((n,g)=>n+(g.on?g.subs.filter(s=>s.on).length:0),0);
   const subAll=CATS.reduce((n,g)=>n+g.subs.length,0);
-  $('catInfo').textContent=on+'/'+CATS.length+' 个大分类 · '+subOn+'/'+subAll+' 个细分类显示中 · 改动保存后生效';
+  // 已隐藏但当前不在分类树里的（源停用 / 树正在重建）：保存时不会丢，树更新后仍是隐藏
+  const shown=new Set(); CATS.forEach(g=>{shown.add(g.name); g.subs.forEach(s=>shown.add(s.name));});
+  const ghost=(j.off||[]).filter(n=>!shown.has(n));
+  $('catInfo').textContent=on+'/'+CATS.length+' 个大分类 · '+subOn+'/'+subAll+' 个细分类显示中'
+    +(ghost.length?' · 另有 '+ghost.length+' 个已隐藏分类暂不在分类树里（仍保持隐藏）':'')
+    +' · 改动保存后生效';
 }
 function renderCats(){
   const box=$('catlist'); box.innerHTML='';
@@ -3042,16 +3050,20 @@ function renderCats(){
   CATS.forEach((g,gi)=>{
     const mk=(on,txt,sub,gi2,si2)=>{
       const row=document.createElement('div');
-      row.className='srcrow'+(sub?' catsub':'')+(!on?' off':'');
+      row.className='srcrow'+(sub?' catsub':'')+((!on||(sub&&!g.on))?' off':'');
       if(sub) row.style.paddingLeft='34px';
       row.draggable=true;
       row.dataset.kind=sub?'s':'g'; row.dataset.gi=String(gi);
       if(sub) row.dataset.si=String(si2);
       const sw=document.createElement('label'); sw.className='switch';
-      const cb=document.createElement('input'); cb.type='checkbox'; cb.checked=!!on;
+      const cb=document.createElement('input'); cb.type='checkbox';
+      // 细分类是否显示跟大分类走：大分类关掉时细分类一律显示为关（灰掉不可单独开），
+      // 大分类重新打开后各细分类回到自己上次的状态（默认开）
+      cb.checked=sub?(!!on && !!g.on):!!on;
+      if(sub && !g.on){ cb.disabled=true; sw.style.opacity='.45'; }
       cb.onchange=()=>{
         if(sub){ g.subs[si2].on=cb.checked; }
-        else{ g.on=cb.checked; g.subs.forEach(s=>s.on=cb.checked); }
+        else{ g.on=cb.checked; }
         renderCats();
       };
       const ii=document.createElement('i'); sw.appendChild(cb); sw.appendChild(ii);
