@@ -18,7 +18,7 @@ LUNA = os.environ.get("LUNA_BASE", "http://192.168.3.100:3030")
 SELF = os.environ.get("SELF_BASE", "http://192.168.3.100:3032")
 LISTEN_PORT = int(os.environ.get("GUARD_PORT", "3032"))
 CONFIG_PATH = os.environ.get("GUARD_CONFIG", "/app/config.json")
-ADMIN_VER = "v2.16"
+ADMIN_VER = "v2.18"
 START_TS = time.time()
 try:
     SELF_HOST = (urllib.parse.urlsplit(SELF).hostname or "").strip()
@@ -67,7 +67,7 @@ _f = {"cats": list(DEFAULT_CATS), "titles": list(DEFAULT_TITLES),
       "img_max_mb": 256, "img_keep_days": 30, "img_live_hours": 6, "tmdb_keep_days": 60,
       "cache_max_mb": 512, "cache_auto_clean": True,
       "sh_on": True, "sh_sec": 600, "sh_fail": 3, "sh_ok": 2, "sh_to": 10,
-      "asort_on": False, "asort_mode": "avg", "asort_min": 2,
+      "asort_on": True, "asort_mode": "avg", "asort_min": 2,
       "asort_scope": "all", "asort_fail_last": True,
       # 自定义源：每个端口独立，append 到从 LunaTV 同步的源里；type=cms(标准苹果CMS) / hongguo(红果短剧)
       "custom": []}
@@ -856,7 +856,7 @@ def apply_config(c):
     _f["sh_ok"] = max(1, min(10, int(c.get("sourceHealthRecover") or 2)))
     _f["sh_to"] = max(3, min(60, int(c.get("sourceHealthTimeout") or 10)))
     # 按响应时间自动排序：延时小的源排最前（影响下发顺序 + 聚合采集顺序）
-    _f["asort_on"] = bool(c.get("sourceAutoSortEnabled", False))
+    _f["asort_on"] = bool(c.get("sourceAutoSortEnabled", True))
     _f["asort_mode"] = "recent" if str(c.get("sourceAutoSortMode") or "avg") == "recent" else "avg"
     _f["asort_min"] = max(1, min(20, int(c.get("sourceAutoSortMinProbes") or 2)))
     _f["asort_scope"] = str(c.get("sourceAutoSortScope") or "all")
@@ -972,7 +972,7 @@ def save_config(c):
         "sourceHealthFail": max(1, min(20, int(pick("sourceHealthFail", 3) or 3))),
         "sourceHealthRecover": max(1, min(10, int(pick("sourceHealthRecover", 2) or 2))),
         "sourceHealthTimeout": max(3, min(60, int(pick("sourceHealthTimeout", 10) or 10))),
-        "sourceAutoSortEnabled": bool(pick("sourceAutoSortEnabled", False)),
+        "sourceAutoSortEnabled": bool(pick("sourceAutoSortEnabled", True)),
         "sourceAutoSortMode": "recent" if str(pick("sourceAutoSortMode", "avg")) == "recent" else "avg",
         "sourceAutoSortMinProbes": max(1, min(20, int(pick("sourceAutoSortMinProbes", 2) or 2))),
         "sourceAutoSortScope": str(pick("sourceAutoSortScope", "all") or "all"),
@@ -1590,7 +1590,10 @@ SH_HIST = 20           # 每源保留最近 20 次探测结果，用于算成功
 SH_WORKERS = 4         # 并发探测数（别太高，源站会限流导致误判）
 SH_REFIRE = 1.5        # 首次失败后隔多久再探一次，两次都失败才计数
 SH_BOOT_DELAY = 40     # 启动后等聚合建树跑完再开始首轮探测
+SH_QUICK_SEC = 300     # 探测失败的源：5 分钟后单独复检，别等下一轮（全量间隔可能是小时级）
+SH_RECOVER_SEC = 1800  # 已自动停用的源：30 分钟复检一轮，尽快恢复，不用等全量
 _sh = {"items": {}, "auto": set(), "log": [], "next": 0.0, "ts": 0.0,
+       "quick": {}, "rec_ts": 0.0,
        "running": False, "dirty": False, "lock": threading.Lock()}
 
 
@@ -1651,28 +1654,38 @@ def sh_log(text, key="", kind=""):
     _sh["dirty"] = True
 
 
-def sh_sort_key(k):
-    """自动排序键：响应快的排最前
+def sh_score(k):
+    """源综合分：越小越靠前（延迟低、成功率高的排前面，打开快、少卡顿）。
+    样本不足返回 None（先保持手动顺序）；失败源由 sh_sort_key 单独沉底。"""
+    it = _sh["items"].get(k) or {}
+    hist = [int(x) for x in (it.get("hist") or []) if x in (0, 1)]
+    msh = [int(x) for x in (it.get("msh") or []) if x]
+    last = int(it.get("ms") or 0)
+    need = max(1, int(_f.get("asort_min") or 2))
+    if len(msh) < need and len(hist) < need:
+        return None
+    avg = int(sum(msh) / len(msh)) if msh else last
+    if str(_f.get("asort_mode") or "avg") == "recent":
+        base = int(avg * 0.3 + (last or avg) * 0.7)    # 偏重最近一次，但不至于一次抖动就跳水
+    else:
+        base = int(avg * 0.7 + (last or avg) * 0.3)
+    rate = (float(sum(hist)) / len(hist)) if hist else 1.0
+    fail = int(it.get("fail") or 0)
+    return base + int((1.0 - rate) * 3000) + fail * 1500
 
-    第 0 档：测够次数且最近一次正常 → 按平均/最近延时升序
-    第 1 档：还没测够次数（没数据）→ 保持用户手动顺序，排在已测源之后
+
+def sh_sort_key(k):
+    """自动排序键：打开快、延迟低、成功率高的源排最前
+
+    第 0 档：有探测数据 → 按综合分升序（延迟 + 成功率 + 连续失败惩罚）
+    第 1 档：还没测过（没数据）→ 保持用户手动顺序，排在已测源之后
     第 2 档：最近一次探测失败 → 排最末（可在设置里关掉）
     """
     it = _sh["items"].get(k) or {}
-    hist = [int(x) for x in (it.get("msh") or []) if x]
-    ts = float(it.get("ts") or 0)
-    if ts and not it.get("ok") and _f.get("asort_fail_last", True):
+    if it.get("ts") and not it.get("ok") and _f.get("asort_fail_last", True):
         return (2, 0)
-    if str(_f.get("asort_mode") or "avg") == "recent":
-        ms = int(it.get("ms") or (hist[-1] if hist else 0))
-        enough = bool(ms)
-    else:
-        need = max(1, int(_f.get("asort_min") or 2))
-        enough = len(hist) >= need
-        ms = int(sum(hist) / len(hist)) if hist else 0
-    if not enough:
-        return (1, 0)
-    return (0, ms)
+    sc = sh_score(k)
+    return (0, sc) if sc is not None else (1, 0)
 
 
 def sh_drop_cache():
@@ -1714,6 +1727,23 @@ def sh_probe(key, timeout=None):
         detail = ("分类 %d 个" % len(cls)) if cls else ("列表 %d 条" % len(lst) if lst else "返回空数据")
     except Exception as e:
         ok, detail = False, str(e)[:70]
+        # 有些源站对 TVBox/1.0.0 这个 UA 直接 403 或限速超时，换浏览器 UA 再试一次，
+        # 避免把本来正常的源判死（连接被拒/域名解析这类换 UA 也没用，直接跳过）
+        if not meta.get("custom") and re.search(r"(40[13]|Forbidden|timed?\s?out|限流)", detail, re.I):
+            try:
+                url2 = meta["api"] + ("&" if "?" in meta["api"] else "?") + "ac=class"
+                req2 = urllib.request.Request(url2, headers={
+                    "User-Agent": LINE_UA,
+                    "Accept": "application/json,text/plain,*/*"})
+                raw2 = urllib.request.urlopen(req2, timeout=to).read().decode("utf-8", "ignore")
+                d2 = json.loads(raw2)
+                cls2 = (d2.get("class") or []) if isinstance(d2, dict) else []
+                lst2 = (d2.get("list") or []) if isinstance(d2, dict) else []
+                if cls2 or lst2:
+                    ok = True
+                    detail = ("分类 %d 个（浏览器UA）" % len(cls2)) if cls2 else ("列表 %d 条（浏览器UA）" % len(lst2))
+            except Exception as e2:
+                detail = str(e2)[:70] or detail
     return ok, int((time.time() - t0) * 1000), detail
 
 
@@ -2046,6 +2076,16 @@ def sh_note(key, ok, ms=0, detail="", probe=True, persist=True):
             sh_log("恢复启用 · 连续 %d 次探测正常" % c["ok"], recovered, "on")
         if dropped:
             sh_log("自动停用 · 连续 %d 次探测失败（%s）" % (it["fail"], it["err"]), dropped, "off")
+        # 快检队列：本轮失败的源 5 分钟后再单独复检，让「连续失败」尽快凑够，
+        # 源真的挂了不用等到下一轮全量（全量间隔可能是小时级）；手动关掉的不催
+        q = _sh.setdefault("quick", {})
+        if ok or key in _sh["auto"] or key in _f["disabled"] or \
+                bool((sources_cached().get(key) or {}).get("disabled")):
+            q.pop(key, None)
+        else:
+            q[key] = now + SH_QUICK_SEC
+            if len(q) > 200:
+                q.clear()
         _sh["dirty"] = True
     if dropped:
         print("[srchealth] 自动停用 %s：连续 %d 次失败" % (dropped, c["fail"]), flush=True)
@@ -2071,11 +2111,39 @@ def sh_probe_retry(key):
     return False, ms2 or ms, detail2 or detail
 
 
+def sh_prune_keys(srcs=None):
+    """源列表里已经删掉的 key（换源留下的幽灵）从检测记录 / 自动停用 / 快检队列里清掉，
+    否则「自动停用 N 个」越统计越多，恢复探测也会去探已经不存在的源"""
+    srcs = srcs if isinstance(srcs, dict) else sources_cached()
+    if not srcs:
+        return 0
+    n = 0
+    with _sh["lock"]:
+        for k in [k for k in _sh["items"] if k not in srcs]:
+            _sh["items"].pop(k, None)
+            n += 1
+        for k in [k for k in _sh["auto"] if k not in srcs]:
+            _sh["auto"].discard(k)
+            n += 1
+        q = _sh.setdefault("quick", {})
+        for k in [k for k in q if k not in srcs]:
+            q.pop(k, None)
+        if n:
+            _sh["dirty"] = True
+    if n:
+        print("[srchealth] 清理 %d 条已删除源的记录" % n, flush=True)
+    return n
+
+
 def sh_probe_all(keys=None, auto=False):
     """并发探测全部源（含已自动停用的源，否则永远恢复不回来）"""
     if _sh.get("running"):
         return {"ok": True, "skipped": True}
     srcs = sources_cached()
+    try:
+        sh_prune_keys(srcs)
+    except Exception as e:
+        print("[srchealth] prune fail: %s" % str(e)[:50], flush=True)
     if keys:
         targets = [k for k in keys if k in srcs]
     else:
@@ -2110,21 +2178,39 @@ def sh_probe_all(keys=None, auto=False):
             sh_save(True)
         else:
             sh_save()
-    print("[srchealth] 探测完成 %d 源 · 正常 %d / 异常 %d · %.1fs"
-          % (len(targets), alive, dead, time.time() - t0), flush=True)
+    if not keys:      # 快检/恢复只探几个源，不刷全量日志
+        print("[srchealth] 探测完成 %d 源 · 正常 %d / 异常 %d · %.1fs"
+              % (len(targets), alive, dead, time.time() - t0), flush=True)
     return {"ok": True, "probed": len(targets), "alive": alive, "dead": dead,
             "sec": round(time.time() - t0, 1)}
 
 
 def sh_tick():
-    """由 warm_loop 每 15 秒调一次：到点就起一轮全量探测"""
+    """由 warm_loop 每 15 秒调一次：
+    ①快检：本轮失败的源 5 分钟后单独复检（不动全量节奏）
+    ②已自动停用的源 30 分钟复检一轮，尽快恢复
+    ③其余按配置的全量间隔"""
     c = sh_conf()
     if not c["on"] or _sh.get("running"):
         return
     now = time.time()
+    with _sh["lock"]:
+        q = _sh.setdefault("quick", {})
+        due = [k for k, ts in list(q.items()) if float(ts or 0) <= now]
+        for k in due:
+            q.pop(k, None)
+    if due:
+        threading.Thread(target=sh_probe_all, kwargs={"keys": due}, daemon=True).start()
+        return
+    if _sh["auto"] and now - float(_sh.get("rec_ts") or 0) >= SH_RECOVER_SEC:
+        _sh["rec_ts"] = now
+        threading.Thread(target=sh_probe_all,
+                         kwargs={"keys": sorted(_sh["auto"])}, daemon=True).start()
+        return
     if now < float(_sh.get("next") or 0):
         return
     _sh["next"] = now + c["sec"]
+    _sh["rec_ts"] = now
     threading.Thread(target=sh_probe_all, daemon=True).start()
 
 
@@ -2173,9 +2259,18 @@ def sh_snapshot():
             "hist": hist[-12:],
             "pos": int(eff.get(k) or 0),       # 自动排序后的实际顺序（0 = 未参与下发）
             "sortMs": int(sum(msh) / len(msh)) if msh else int(it.get("ms") or 0),
+            "score": sh_score(k),
         })
-    rank = {"auto_off": 0, "bad": 1, "manual_off": 2, "luna_off": 3, "unknown": 4, "ok": 5}
-    items.sort(key=lambda x: (rank.get(x["state"], 9), x["key"]))
+    # 排序：与「片源列表」完全同一套综合分（延迟 + 成功率 + 失败惩罚），
+    # 能用的按分从优到劣排前面，没测过的居中，失败/停用一律沉底
+    rank = {"ok": 0, "unknown": 1, "bad": 2, "manual_off": 3, "luna_off": 3, "auto_off": 4}
+
+    def _ord(x):
+        sc = x.get("score")
+        return (rank.get(x["state"], 5),
+                (sc if sc is not None else 99999) if x["state"] == "ok" else 0,
+                x["key"])
+    items.sort(key=_ord)
     total = len(items)
     ok_n = len([x for x in items if x["state"] == "ok"])
     bad_n = len([x for x in items if x["state"] == "bad"])
@@ -3742,6 +3837,13 @@ def src_cooling(key):
     return bool(r) and int(r.get("n") or 0) >= 2 and time.time() - float(r.get("ts") or 0) < SRC_FAIL_COOL
 
 
+def _src_usable(key):
+    """这条源现在能不能取数：没停用，且不在失败冷却期。
+    聚合分类页 / 详情 / 搜索共用它，源一停用或连续报错就立刻从结果里消失，
+    避免机顶盒里留着「点开打不开」的条目。"""
+    return bool(key) and src_on(key) and not src_cooling(key)
+
+
 def search_targets(base_key):
     """聚合搜索要打哪些上游：主源 + 额外源（数量受 searchLimit 限制）
 
@@ -4275,7 +4377,7 @@ def merge_detail(query, ids_raw, timeout=25):
         k, vid = _agg_id_unpack(token)
         if not k:
             continue
-        if src_off(k):          # 停用源不再提供详情（历史收藏点开会提示源已停用）
+        if not _src_usable(k):          # 停用源 / 连续报错冷却中：不再提供详情，免得点开转圈
             continue
         groups.setdefault(k, []).append(vid)
         order.append(k)
@@ -4987,8 +5089,9 @@ def agg_cat_pool(tid, flt=None, force=False):
         hit = _agg["pool"].get(ckey)
     # 客户端触发采集关掉时：缓存过期也继续用（宁可旧一点，也不在浏览时回源）
     if hit and (time.time() - hit[0] < agg_pool_ttl() or not lazy):
-        # 缓存里可能还有刚被停用源的条目，出池前再按来源过一遍
-        live = [v for v in hit[1] if src_on(item_src(v))]
+        # 缓存里可能还有刚被停用 / 连续报错的源，出池前再按来源过一遍
+        cool = {k for k in {item_src(v) for v in hit[1]} if not _src_usable(k)}
+        live = [v for v in hit[1] if item_src(v) not in cool]
         if not live and not flt and tid not in _agg.get("top", set()):
             with _agg["lock"]:
                 _agg["empty"].setdefault(tid, time.time())
@@ -5093,7 +5196,7 @@ def agg_cat_pool(tid, flt=None, force=False):
     for v in items:
         if not isinstance(v, dict):
             continue
-        if not src_on(item_src(v)):     # 抓取途中源被停用：结果同样丢弃
+        if not _src_usable(item_src(v)):   # 抓取途中源被停用 / 进入失败冷却：结果同样丢弃
             continue
         # 内容屏蔽：分类 / 标题 / 简介 / 演员 / 导演 / 地区 / 备注任一命中即剔除
         if bad_video(v, deep=True):
@@ -5198,6 +5301,15 @@ def agg_detail_page(ids_raw, ac="videolist"):
                 out["msg"] = "无数据"
     except Exception:
         pass
+    # 整条 id 都指向已停用 / 冷却中的源：给个明确提示，别让机顶盒一直转圈
+    if not (out.get("list") or []):
+        try:
+            ks = [k for k in (_agg_id_unpack(t.strip())[0]
+                              for t in str(ids_raw).split(",") if t.strip()) if k]
+            if ks and not any(_src_usable(k) for k in ks):
+                out["msg"] = "该资源来自已停用源，请返回重新搜索"
+        except Exception:
+            pass
     return out
 
 
@@ -5217,7 +5329,7 @@ ACQ_BOOT_DELAY = 90        # 启动后等分类树建好再开始首轮预采集
 _acq = {"running": False, "started": 0.0, "finished": 0.0, "next": 0.0,
         "stop": False, "cur": "", "done": 0, "total": 0, "cats": 0, "items": 0,
         "failed": 0, "abort": "", "trigger": "", "last": {}, "log": [],
-        "dirty": False, "lock": threading.Lock()}
+        "cat_ts": {}, "dirty": False, "lock": threading.Lock()}
 
 
 def acq_load():
@@ -5228,6 +5340,8 @@ def acq_load():
             _acq["last"] = d.get("last") or {}
             _acq["log"] = [x for x in (d.get("log") or []) if isinstance(x, dict)][-ACQ_LOG:]
             _acq["next"] = float(d.get("next") or 0)
+            _acq["cat_ts"] = {str(k): float(v or 0)
+                              for k, v in (d.get("catTs") or {}).items()}
     except Exception:
         pass
 
@@ -5237,7 +5351,8 @@ def acq_save(force=False):
         return
     with _acq["lock"]:
         data = {"ts": time.time(), "next": _acq["next"],
-                "last": _acq["last"], "log": _acq["log"][-ACQ_LOG:]}
+                "last": _acq["last"], "log": _acq["log"][-ACQ_LOG:],
+                "catTs": dict(_acq.get("cat_ts") or {})}
         _acq["dirty"] = False
     tmp = ACQ_FILE + ".tmp"
     try:
@@ -5304,13 +5419,20 @@ def acq_targets(scope=None, hot=None, maxn=None):
         vis = []
     tops = [c for c in vis if not c.get("type_pid")]
     subs = [c for c in vis if c.get("type_pid")]
-    subs.sort(key=lambda c: len(agg_map_on(c.get("type_id"))), reverse=True)   # 源多的先热
+    ct = _acq.get("cat_ts") or {}
     if scope == "top":
         picked = tops
     elif scope == "all":
         picked = tops + subs
     else:
+        # 热分类里优先挑「最久没采」的细分类，源多的优先当次级条件
+        subs.sort(key=lambda c: (float(ct.get(str(c.get("type_id"))) or 0),
+                                 -len(agg_map_on(c.get("type_id")))))
         picked = tops + subs[:max(0, hot)]
+    # 轮转：上次采得越久越先采。预算不够被截断时，下一轮自然从后面接着采，
+    # 不会再出现「每次只采前 N 个、后面永远轮不到」的饿死
+    picked.sort(key=lambda c: (float(ct.get(str(c.get("type_id"))) or 0),
+                               -len(agg_map_on(c.get("type_id")))))
     return [{"tid": str(c.get("type_id")), "name": str(c.get("type_name") or ""),
              "pid": str(c.get("type_pid") or "")} for c in picked][:max(1, maxn)]
 
@@ -5370,6 +5492,13 @@ def acq_run(trigger="manual", scope=None, hot=None, maxn=None, budget=None):
             _agg["empty"].pop(tid, None)
         try:
             rows = agg_cat_pool(tid, None, force=True)
+            with _acq["lock"]:
+                cs = _acq.setdefault("cat_ts", {})
+                cs[tid] = time.time()
+                if len(cs) > 600:
+                    for k in sorted(cs, key=lambda x: cs[x])[:len(cs) - 600]:
+                        cs.pop(k, None)
+                _acq["dirty"] = True
             return int(len(rows or []))
         except Exception as e:
             print("[aggcollect] %s fail: %s" % (tid, str(e)[:50]), flush=True)
@@ -5846,10 +5975,11 @@ class Handler(BaseHTTPRequestHandler):
                           "pos": eff.get(k, len(eff)) + 1 if k in eff else 0}
                          for k, v in sources_cached().items()]
                 asort_on = bool(_f.get("asort_on")) and str(_f.get("asort_scope") or "all") in ("all", "deliver")
-                if asort_on:      # 自动排序开启：列表顺序 = 实际下发顺序
+                if asort_on:      # 自动排序开启：列表顺序 = 实际下发顺序（停用源没有排位，自然落到最后）
                     items.sort(key=lambda x: (eff.get(x["key"], 9999), order.get(x["key"], 9999)))
-                else:
-                    items.sort(key=lambda x: order.get(x["key"], len(order) + 100))
+                else:             # 手动排序：停用的源沉底，别夹在能用的源中间
+                    items.sort(key=lambda x: (1 if x["disabled"] else 0,
+                                              order.get(x["key"], len(order) + 100)))
                 keys = [x["key"] for x in items if not x["disabled"]]
                 delivered = pick_delivered(keys)
                 return self._json({"ok": True, "sources": items,
