@@ -272,7 +272,7 @@ td .op.warn:hover{background:#3a2226;color:#ff8c8c}
     <button data-p="cache">缓存管理</button>
     <button data-p="logo">LOGO 设置</button>
   </nav>
-  <div class="sidefoot">端口 <b id="ftPort">—</b> · <span id="ftName">局域网管理</span><br><span id="version">v2.25</span></div>
+  <div class="sidefoot">端口 <b id="ftPort">—</b> · <span id="ftName">局域网管理</span><br><span id="version">v2.26</span></div>
 </aside>
 
 <main>
@@ -594,19 +594,6 @@ td .op.warn:hover{background:#3a2226;color:#ff8c8c}
           <span class="muted">只改页面，点下面「保存词库并生效」才写入</span></div>
       </div>
       <div class="rowbtns"><button onclick="saveWords()">保存词库并生效</button><span class="muted">保存后立即生效，无需重启</span></div>
-    </div>
-    <div class="card">
-      <h2>推荐保护词库 <small>点词切换选中 · 只补词库里还没有的</small></h2>
-      <div class="muted" style="margin-bottom:10px;line-height:1.8">
-        默认选中的是与成人内容强相关的词，误伤风险低；<b>虚线框</b>的是高危词（如「学生」「偷拍」可能误伤正常影视剧），点一下才会选中。补齐后仍需点上面的「保存词库并生效」。
-      </div>
-      <div style="margin-bottom:6px"><b style="font-size:12.5px;color:#aab2c5">分类词库</b></div>
-      <div class="chips" id="recoCat"></div>
-      <div style="margin:6px 0"><b style="font-size:12.5px;color:#aab2c5">标题 / 详情词库</b></div>
-      <div class="chips" id="recoTitle"></div>
-      <div class="rowbtns"><button onclick="applyReco()">补齐选中的词</button>
-        <button class="ghost" onclick="recoReset()">恢复默认勾选</button>
-        <span class="muted" id="recoInfo">—</span></div>
     </div>
     <div class="card">
       <h2>拦截测试 <small>先测一段文字，再测真实片源，确认不漏也不误伤</small></h2>
@@ -1405,7 +1392,7 @@ async function loadStatus(){
   }
   $('s-img').textContent=(st.imgMB??0);
   ADULT=!!st.adultMode; applyAdultMode();
-  if($('version')) $('version').textContent=(INST&&INST.version)||st.version||'v2.25';
+  if($('version')) $('version').textContent=(INST&&INST.version)||st.version||'v2.26';
   $('pillText').textContent='运行中 · '+(st.sourcesEnabled??st.sources)+'/'+st.sources+' 源启用';
   const off=[];
   if(st.filterOn===false) off.push('屏蔽已关闭');
@@ -1899,74 +1886,7 @@ function renderClients(dev){
 }
 
 /* ---------- 屏蔽词 ---------- */
-const RECO={
-  categories:[
-    ['伦理',1],['倫理',1],['里番',1],['成人',1],['福利',1],['情色',1],['色情',1],['激情',1],
-    ['三级',1],['三级片',1],['av',1],['女优',1],['男优',1],['18禁',1],['限制级',1],['r18',1],
-    ['人妖',1],['巨乳',1],['自拍',1],['凸凸',1],['啪啪',1],['做爱',1],['援交',1],
-    ['夜色',1],['花边',1],['日本伦理',1],['西方伦理',1],['韩国伦理',1],['港台三级',1],['三级伦理',1],
-    ['福利视频',1],['海外抖音',1],['两性课堂',1],['里番动漫',1],['伦理片',1],['理论片',1],['写真热舞',1],['擦边短剧',1],
-    ['无码',1],['有码',1],['无修正',1],['肉番',1],['工口',1],['成人动漫',1],['痴女',1],['未亡人',1],
-    ['写真',0],['走光',0],['偷拍',0],['夜场',0],['主播',0],['按摩',0],['桑拿',0]
-  ],
-  titles:[
-    ['调教',1],['重口',1],['擦边',1],['诱惑',1],['福利姬',1],['探花',1],['黑料',1],['换脸',1],
-    ['迷奸',1],['迷药',1],['偷情',1],['乱伦',1],['近亲',1],['人妻',1],['熟女',1],['少妇',1],
-    ['三级片',1],['无码',1],['有码',1],['无修正',1],['里番',1],['肉番',1],['工口',1],['禁片',1],
-    ['床戏',1],['激情戏',1],['裸照',1],['脱衣',1],['未亡人',1],['痴女',1],['SM',1],
-    ['学生',0],['正太',0],['幼女',0],['童颜',0],['明星脸',0],['母狗',0],['裸',0]
-  ]
-};
-const RECO_ON={categories:{},titles:{}};
 function recoKey(kind){return kind==='cat'?'categories':'titles';}
-function renderReco(){
-  [['recoCat','categories'],['recoTitle','titles']].forEach(([box,key])=>{
-    const el=$(box); if(!el) return; el.innerHTML='';
-    RECO[key].forEach(([w,def])=>{
-      const own=(CFG[key]||[]).some(x=>String(x).toLowerCase()===w.toLowerCase());
-      const on=own||(w in RECO_ON[key]?RECO_ON[key][w]:!!def);
-      const d=document.createElement('div');
-      d.className='chip'+(on?' sel':'')+(own?' own':'')+(def?'':' risk');
-      const b=document.createElement('b'); b.textContent=w;
-      d.appendChild(b);
-      if(!own){
-        d.title='点一下'+(on?'取消选取':'选取');
-        d.onclick=()=>{RECO_ON[key][w]=!on;renderReco();};
-      }else d.title='词库里已有';
-      el.appendChild(d);
-    });
-  });
-  const info=$('recoInfo');
-  if(info){
-    let n=0;
-    [['categories'],['titles']].forEach(([key])=>{
-      RECO[key].forEach(([w,def])=>{
-        const own=(CFG[key]||[]).some(x=>String(x).toLowerCase()===w.toLowerCase());
-        const on=own||(w in RECO_ON[key]?RECO_ON[key][w]:!!def);
-        if(!own&&on) n++;
-      });
-    });
-    info.textContent=n?'选中的 '+n+' 个词尚未加入词库':'选中的词都已在词库里';
-  }
-}
-function applyReco(){
-  let add=0,miss=[];
-  ['categories','titles'].forEach(key=>{
-    RECO[key].forEach(([w,def])=>{
-      const own=(CFG[key]||[]).some(x=>String(x).toLowerCase()===w.toLowerCase());
-      const on=own||(w in RECO_ON[key]?RECO_ON[key][w]:!!def);
-      if(own||!on) return;
-      (CFG[key]=CFG[key]||[]).push(w); add++;
-    });
-  });
-  if(!add){toast('没有需要补的词');return;}
-  renderChips();
-  toast('已补入 '+add+' 个词 · 点上方「保存词库并生效」写入');
-}
-function recoReset(){
-  RECO_ON.categories={}; RECO_ON.titles={}; renderReco(); toast('已恢复默认勾选');
-}
-
 /* ---------- 未成年保护词库（GitHub 订阅 · 只读） ---------- */
 let LEX={on:true,auto:true,hours:24,skipRisky:true,exclude:[],sources:[],log:[]};
 function lexWhen(ts){
@@ -2194,7 +2114,7 @@ function renderChips(){
     el.innerHTML=''; el.classList.remove('empty');
     if(!arr.length){
       el.classList.add('empty');
-      el.innerHTML='<span class="muted">词库为空 · 用下面的输入框批量粘贴，或点「推荐保护词库」补齐</span>';
+      el.innerHTML='<span class="muted">词库为空 · 用下面的输入框批量粘贴，或参考上方的未成年保护词库（订阅）</span>';
     }else if(!list.length){
       el.classList.add('empty');
       el.innerHTML='<span class="muted">没有匹配「'+esc(f)+'」的词</span>';
@@ -2209,7 +2129,7 @@ function renderChips(){
     }
     const c=$(cid); if(c) c.textContent=arr.length+' 条'+(f?' · 匹配 '+list.length+' 条':'');
   });
-  paintWordStats(); renderReco();
+  paintWordStats();
 }
 function addToList(key,w){
   const v=String(w||'').trim().slice(0,40);
