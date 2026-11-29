@@ -272,7 +272,7 @@ td .op.warn:hover{background:#3a2226;color:#ff8c8c}
     <button data-p="cache">缓存管理</button>
     <button data-p="logo">LOGO 设置</button>
   </nav>
-  <div class="sidefoot">端口 <b id="ftPort">—</b> · <span id="ftName">局域网管理</span><br><span id="version">v2.22</span></div>
+  <div class="sidefoot">端口 <b id="ftPort">—</b> · <span id="ftName">局域网管理</span><br><span id="version">v2.25</span></div>
 </aside>
 
 <main>
@@ -492,8 +492,49 @@ td .op.warn:hover{background:#3a2226;color:#ff8c8c}
       <div class="muted" style="margin-top:10px;line-height:1.9">
         判定顺序：<b>分类名</b>命中分类词库 → 剔除；<b>片名</b>命中任一库 → 剔除；<b>简介 / 演员 / 导演 / 编剧 / 地区 / 语言 / 备注 / 标签</b>命中标题词库或分类词库的中文词 → 剔除。任一命中即整条屏蔽。<br>
         分类词库里的中文词会<b>自动参与详情过滤</b>，不必重复加到标题词库；<code>av</code>、<code>r18</code> 这类纯英文短词只在标题与独立词边界匹配，避免误伤 <code>have</code>、<code>brave</code>。<br>
-        这里的统计就是<b>本端实际生效</b>的词；两端词库由下方「屏蔽词自动同步」保持一致——在 3032 或 3035 任一端改完保存，另一端会自动跟随。
+        这里的统计就是<b>本端实际生效</b>的词；两端词库由下方「屏蔽词自动同步」保持一致——在 3032 或 3035 任一端改完保存，另一端会自动跟随。<br>
+        订阅的<b>未成年保护词库</b>是另一份只读词表，单独统计，见下一张卡片。
       </div>
+    </div>
+    <div class="card" id="lexCard">
+      <h2>未成年保护词库 <small id="lexHint">订阅 GitHub 开源词库 · 自动更新 · 只读</small></h2>
+      <div class="field">
+        <div><div class="t">参与三层过滤</div><div class="d">订阅「色情 / 色情类型 / 暴恐 / 涉枪涉爆」四类开源词库，编译成<b>只读词表</b>，和手工词库一起参与分类 / 标题 / 详情判定；只读词表不写进你的词库，也不会被「屏蔽词自动同步」搬来搬去</div></div>
+        <div class="ctl"><label class="switch"><input type="checkbox" id="lexOn" onchange="lexToggle('on')"><i></i></label></div>
+      </div>
+      <div class="field">
+        <div><div class="t">自动更新</div><div class="d">后台每 <b id="lexHoursTxt">24</b> 小时抽查一次上游，只有内容真的变了（sha 不同）才重建词表并刷新过滤缓存；关掉后词表照旧生效，只是不再联网检查</div></div>
+        <div class="ctl"><label class="switch"><input type="checkbox" id="lexAuto" onchange="lexToggle('auto')"><i></i></label></div>
+      </div>
+      <div class="field">
+        <div><div class="t">检查间隔</div><div class="d">间隔越短越及时，流量也越多；上游是开源词库，一天一次通常够用</div></div>
+        <div class="ctl"><select class="sel" id="lexHours" style="width:132px" onchange="lexSetHours()">
+          <option value="6">每 6 小时</option><option value="12">每 12 小时</option><option value="24">每天</option>
+          <option value="48">每 2 天</option><option value="72">每 3 天</option><option value="168">每周</option></select></div>
+      </div>
+      <div class="field">
+        <div><div class="t">易误伤词跳过</div><div class="d">「按摩 / 偷拍 / 自拍 / 写真 / 丝袜 / 大波」这类词只在<b>分类名</b>里匹配，不参与标题与详情，避免误伤正常影视剧（推荐保持开启）</div></div>
+        <div class="ctl"><label class="switch"><input type="checkbox" id="lexSkip" onchange="lexToggle('skip')"><i></i></label></div>
+      </div>
+      <div class="grid" style="margin-top:14px">
+        <div class="stat"><div class="n" id="lex-ver">-</div><div class="l">词库版本</div></div>
+        <div class="stat"><div class="n" id="lex-eff">-</div><div class="l">生效词数</div></div>
+        <div class="stat"><div class="n" id="lex-skip">-</div><div class="l">跳过（易误伤）</div></div>
+        <div class="stat"><div class="n" id="lex-hits">-</div><div class="l">本次运行命中</div></div>
+      </div>
+      <div class="muted" id="lexMeta" style="margin-top:10px;line-height:1.9">—</div>
+      <div class="chips" id="lexSrc" style="margin-top:10px"></div>
+      <div style="margin-top:8px">
+        <div class="muted" style="margin-bottom:6px">自定义排除：这些词不参与匹配。只用来排除<b>订阅词库</b>里的误伤词，手工词库的词请在上面两张卡片里删。</div>
+        <div class="chips" id="lexEx"></div>
+        <div class="addrow"><input type="text" id="newlexex" placeholder="单个词，回车添加，如：写真"
+          onkeydown="if(event.key==='Enter')addLexEx()"><button onclick="addLexEx()">排除</button></div>
+      </div>
+      <div class="rowbtns" style="margin-top:12px">
+        <button id="lexUpBtn" onclick="lexUpdate()">立即检查更新</button>
+        <span class="muted" id="lexInfo">—</span>
+      </div>
+      <div class="muted" id="lexLog" style="margin-top:10px;line-height:1.9"></div>
     </div>
     <div class="card" id="wsCard">
       <h2>屏蔽词自动同步 <small id="wsHint">3032 与 3035 共用一个词库：改一端，另一端自动跟随</small></h2>
@@ -1364,7 +1405,7 @@ async function loadStatus(){
   }
   $('s-img').textContent=(st.imgMB??0);
   ADULT=!!st.adultMode; applyAdultMode();
-  if($('version')) $('version').textContent=(INST&&INST.version)||st.version||'v2.22';
+  if($('version')) $('version').textContent=(INST&&INST.version)||st.version||'v2.25';
   $('pillText').textContent='运行中 · '+(st.sourcesEnabled??st.sources)+'/'+st.sources+' 源启用';
   const off=[];
   if(st.filterOn===false) off.push('屏蔽已关闭');
@@ -1926,6 +1967,139 @@ function recoReset(){
   RECO_ON.categories={}; RECO_ON.titles={}; renderReco(); toast('已恢复默认勾选');
 }
 
+/* ---------- 未成年保护词库（GitHub 订阅 · 只读） ---------- */
+let LEX={on:true,auto:true,hours:24,skipRisky:true,exclude:[],sources:[],log:[]};
+function lexWhen(ts){
+  const n=+ts||0;
+  return n?new Date(n*1000).toLocaleString('zh-CN',{hour12:false}):'—';
+}
+function lexDur(sec){
+  sec=+sec||0;
+  if(sec<=0) return '即将检查';
+  if(sec<3600) return Math.max(1,Math.round(sec/60))+' 分钟后';
+  if(sec<86400) return (sec/3600).toFixed(1)+' 小时后';
+  return Math.round(sec/86400)+' 天后';
+}
+function renderLex(){
+  const on=!!LEX.on;
+  if($('lexOn')) $('lexOn').checked=on;
+  if($('lexAuto')) $('lexAuto').checked=!!LEX.auto;
+  if($('lexSkip')) $('lexSkip').checked=!!LEX.skipRisky;
+  if($('lexHours')) $('lexHours').value=String(LEX.hours||24);
+  if($('lexHoursTxt')) $('lexHoursTxt').textContent=String(LEX.hours||24);
+  ['lexAuto','lexSkip','lexHours'].forEach(id=>{const el=$(id); if(el) el.disabled=!on;});
+  if($('lex-ver')) $('lex-ver').textContent=LEX.ver||'—';
+  if($('lex-eff')) $('lex-eff').textContent=LEX.effective||0;
+  if($('lex-skip')) $('lex-skip').textContent=(LEX.skipped||0);
+  if($('lex-hits')) $('lex-hits').textContent=(LEX.hits||0);
+  if($('lexHint')) $('lexHint').textContent=on?'订阅 GitHub 开源词库 · 自动更新 · 只读':'已关闭 · 订阅词库不参与任何过滤';
+  if($('lexInfo')&&!LEX.busy) $('lexInfo').textContent=on?'开关与间隔改动即时保存 · 手动检查会立刻联网比对一次':'订阅词库已关闭，仅手工词库生效';
+  const m=$('lexMeta');
+  if(m){
+    if(!LEX.ver&&!LEX.count){
+      m.innerHTML='还没有本地词表 · '+(LEX.running?'正在首次下载…':'启动约 1 分钟后自动检查一次，也可点「立即检查更新」');
+    }else{
+      const kb=Math.round((LEX.bytes||0)/1024);
+      const repo=String(LEX.repo||'').replace('/main/Vocabulary/','').replace(/\/Vocabulary\/?$/,'');
+      m.innerHTML='更新于 <b>'+esc(lexWhen(LEX.updated))+'</b> · 最近检查 '+esc(lexWhen(LEX.checked))
+        +' · 下次检查 <b>'+esc(LEX.auto?lexDur(LEX.nextIn):'已关闭自动更新')+'</b>'
+        +'<br>上游原始 '+(LEX.raw||0)+' 词 · 生效 '+(LEX.effective||0)+' 词 · 跳过 '+(LEX.skipped||0)
+        +' 词 · 词表约 '+kb+' KB · 来源 <code>'+esc(repo)+'</code>';
+    }
+  }
+  const sb=$('lexSrc');
+  if(sb){
+    const arr=LEX.sources||[];
+    sb.innerHTML=arr.length?arr.map(s=>{
+      const ok=!!s.ok;
+      const tail=ok?(s.count||0)+' 词':('读取失败'+(s.cached?' · 用缓存':''));
+      const col=ok?'#39d98a':'#ff6b6b';
+      return '<div class="chip" style="margin:0" title="'+esc(s.error||(s.sha?('sha '+s.sha):''))+'">'
+        +'<b>'+esc(s.name||s.id)+'</b><em style="font-style:normal;font-size:12px;color:'+col+'">'+esc(tail)+'</em></div>';
+    }).join(''):'<span class="muted">还没有来源状态 · 首次检查后显示</span>';
+  }
+  const ex=$('lexEx');
+  if(ex){
+    const arr=LEX.exclude||[];
+    ex.innerHTML=arr.length?arr.map((w,i)=>{
+      const d=document.createElement('div');
+      d.className='chip';
+      const b=document.createElement('b'); b.textContent=w;
+      const s=document.createElement('span'); s.textContent='×'; s.title='不再排除';
+      s.onclick=()=>delLexEx(i);
+      d.appendChild(b); d.appendChild(s);
+      return d.outerHTML;
+    }).join(''):'<span class="muted">没有排除词 · 订阅词库全量生效</span>';
+  }
+  const lg=$('lexLog');
+  if(lg){
+    const lines=(LEX.log||[]).slice(-4).map(x=>esc(x.text)).join('<br>');
+    lg.innerHTML='订阅词库只做「过滤判定」，不会写进你的词库；命中会计入上面的「本次运行命中」，重启后归零。'
+      +(lines?'<br><span class="muted">'+lines+'</span>':'');
+  }
+}
+async function loadLex(){
+  const j=await api('/api/lex');
+  if(!j||!j.ok) return;
+  LEX=j; renderLex();
+}
+async function lexPost(body){
+  const n=(body&&body.action)||'';
+  if(n==='update'){
+    LEX.busy=true;
+    if($('lexUpBtn')){$('lexUpBtn').disabled=true; $('lexUpBtn').textContent='检查中…';}
+    if($('lexInfo')) $('lexInfo').textContent='正在下载并比对上游词库…（最多约 1 分钟）';
+  }
+  const j=await api('/api/lex',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})}).catch(()=>null);
+  LEX.busy=false;
+  if($('lexUpBtn')){$('lexUpBtn').disabled=false; $('lexUpBtn').textContent='立即检查更新';}
+  if(j&&j.ok){LEX=j; renderLex();}
+  return j;
+}
+async function lexToggle(kind){
+  const map={on:'lexOn',auto:'lexAuto',skip:'lexSkip'};
+  const el=$(map[kind]); if(!el) return;
+  const on=el.checked;
+  const j=await lexPost({action:kind,on:on});
+  if(!j||!j.ok){toast('保存失败');loadLex();return;}
+  const txt={on:'未成年保护词库已'+(on?'启用':'关闭'),auto:'自动更新已'+(on?'开启':'关闭'),
+             skip:on?'易误伤词已跳过':'易误伤词也参与匹配'}[kind];
+  toast(txt); loadStatus();
+}
+async function lexSetHours(){
+  const h=parseInt($('lexHours').value||'24',10);
+  const j=await lexPost({action:'hours',hours:h});
+  if(j&&j.ok) toast('检查间隔改为 '+h+' 小时'); else toast('保存失败');
+}
+async function addLexEx(){
+  const inp=$('newlexex'); if(!inp) return;
+  const v=String(inp.value||'').trim();
+  if(!v) return;
+  const arr=(LEX.exclude||[]).slice();
+  if(arr.some(x=>String(x).toLowerCase()===v.toLowerCase())){toast('「'+v+'」已在排除里');inp.value='';return;}
+  arr.push(v);
+  const j=await lexPost({action:'exclude',words:arr});
+  inp.value='';
+  if(j&&j.ok) toast('已排除「'+v+'」'); else toast('保存失败');
+}
+async function delLexEx(i){
+  const arr=(LEX.exclude||[]).slice();
+  const w=arr[i]; if(w==null) return;
+  arr.splice(i,1);
+  const j=await lexPost({action:'exclude',words:arr});
+  if(j&&j.ok) toast('已恢复「'+w+'」参与匹配'); else toast('保存失败');
+}
+async function lexUpdate(){
+  if(LEX.running){toast('正在更新中，请稍候');return;}
+  const j=await lexPost({action:'update'});
+  if(!j){toast('检查失败：接口无响应');return;}
+  if(!j.ok){toast('检查失败：'+((j.error)||'上游不可用'));loadLex();return;}
+  const ch=(j.changed||[]).length, fa=(j.failed||[]).length;
+  toast('检查完成 · 生效 '+(j.effective||j.count||0)+' 词'
+    +(ch?' · 已更新 '+j.changed.join('、'):' · 上游无变化')+(fa?' · 失败 '+j.failed.join('、'):''));
+  loadStatus();
+}
+
 /* ---------- 屏蔽词自动同步（word_sync） ---------- */
 let WS={on:true,peers:[]};
 function wsDiffRow(label,arr){
@@ -2084,9 +2258,14 @@ async function probeText(){
     ? '<b style="color:#ffb020">屏蔽总开关已关闭</b> · 以下结果仅作参考，实际不会拦截'
     : (j.hit?'<b style="color:#ff6b6b">会被屏蔽</b>'+(j.layer?' · 命中层：'+esc(j.layer):'')
             :'<b style="color:#39d98a">不会被屏蔽</b>');
-  const words=(j.words||[]).map(w=>'<span class="chip" style="margin:0 6px 6px 0"><b>'+esc(w)+'</b></span>').join('');
+  const lexSet=new Set((j.lexWords||[]).map(w=>String(w).toLowerCase()));
+  const words=(j.words||[]).map(w=>{
+    const isLex=lexSet.has(String(w).toLowerCase());
+    return '<span class="chip" style="margin:0 6px 6px 0'+(isLex?';border-style:dashed':'')+'"><b>'+esc(w)+'</b></span>';
+  }).join('');
+  const lexTip=(j.lexWords||[]).length?'<div class="muted" style="margin-top:6px">虚线框的是「未成年保护词库（订阅）」命中的词</div>':'';
   $('proberes').innerHTML='<div class="muted" style="line-height:1.8">'+head+'</div>'+
-    (words?'<div style="margin-top:8px"><div class="muted" style="margin-bottom:6px">命中的词</div><div class="chips">'+words+'</div></div>':'');
+    (words?'<div style="margin-top:8px"><div class="muted" style="margin-bottom:6px">命中的词</div><div class="chips">'+words+'</div>'+lexTip+'</div>':'');
 }
 async function loadWords(){
   const c=await api('/api/config');
@@ -2097,6 +2276,7 @@ async function loadWords(){
   if($('titleOn')) $('titleOn').checked=(c.titleFilterEnabled!==false);
   paintFilterUI(false);
   loadWordSync();
+  loadLex();
 }
 function applyAdultMode(){
   const n=$('adultNotice'); if(n) n.style.display=ADULT?'':'none';

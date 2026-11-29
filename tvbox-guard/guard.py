@@ -18,7 +18,7 @@ LUNA = os.environ.get("LUNA_BASE", "http://192.168.3.100:3030")
 SELF = os.environ.get("SELF_BASE", "http://192.168.3.100:3032")
 LISTEN_PORT = int(os.environ.get("GUARD_PORT", "3032"))
 CONFIG_PATH = os.environ.get("GUARD_CONFIG", "/app/config.json")
-ADMIN_VER = "v2.22"
+ADMIN_VER = "v2.25"
 START_TS = time.time()
 try:
     SELF_HOST = (urllib.parse.urlsplit(SELF).hostname or "").strip()
@@ -51,6 +51,9 @@ _f = {"cats": list(DEFAULT_CATS), "titles": list(DEFAULT_TITLES),
       "strict": True,
       # 词库自动同步：两个实例共用一个分类/标题词库
       "word_sync_on": True, "word_sync_last": 0.0,
+      # 未成年保护词库（GitHub 开源词库订阅）：独立于手工词库，自动更新
+      "lex_on": True, "lex_auto": True, "lex_hours": 24, "lex_skip": True,
+      "lex_ex": [],
       "search_all": True, "search_limit": 0, "pinyin_on": True, "pinyin_aliases": [],
       "agg_on": True, "agg_browse": 8, "agg_search": 0, "agg_tvbox": False, "agg_tvsub": False,
       # TVBOX 下发模式：all=全部普通源 / agg=只下发聚合源 / agg_n=聚合源+前 N 个普通源
@@ -71,7 +74,7 @@ _f = {"cats": list(DEFAULT_CATS), "titles": list(DEFAULT_TITLES),
       "asort_scope": "all", "asort_fail_last": True,
       # 自定义源：每个端口独立，append 到从 LunaTV 同步的源里；type=cms(标准苹果CMS) / hongguo(红果短剧)
       "custom": []}
-_stats = {"requests": 0, "blocked": 0, "bcat": 0, "btitle": 0, "thit": 0, "tmiss": 0}
+_stats = {"requests": 0, "blocked": 0, "bcat": 0, "btitle": 0, "thit": 0, "tmiss": 0, "lexHits": 0}
 STAT_FIELDS = ("cat", "title", "hit", "miss")
 STATS_KEEP_MONTHS = max(1, int(os.environ.get("STATS_KEEP_MONTHS", "1")))   # 月度明细只留最近 1 个月，到期自动覆盖
 def stats_path():
@@ -770,6 +773,12 @@ def apply_config(c):
         _f["word_sync_last"] = float(c.get("wordSyncLast") or 0)
     except Exception:
         _f["word_sync_last"] = 0.0
+    # 未成年保护词库（GitHub 订阅）：参与三层过滤，自动更新、可单独关
+    _f["lex_on"] = bool(c.get("lexiconEnabled", True))
+    _f["lex_auto"] = bool(c.get("lexiconAutoUpdate", True))
+    _f["lex_hours"] = max(1, min(168, int(c.get("lexiconIntervalHours") or 24)))
+    _f["lex_skip"] = bool(c.get("lexiconSkipRisky", True))
+    _f["lex_ex"] = [str(x).strip().lower() for x in (c.get("lexiconExclude") or []) if str(x).strip()]
     # 生效的分类词库（保留 cats_all 这个名字：分类判定统一读它）
     _f["cats_all"] = list(_f["cats"])
     # 3035 全分类实例：屏蔽总开关/分类/标题改由配置文件手动控制
@@ -918,6 +927,12 @@ def save_config(c):
         "strictEnabled": bool(pick("strictEnabled", True)),
         "wordSyncEnabled": bool(pick("wordSyncEnabled", True)),
         "wordSyncLast": float(pick("wordSyncLast", 0) or 0),
+        # 未成年保护词库：开关 / 自动更新 / 检查间隔 / 易误伤词跳过 / 自定义排除
+        "lexiconEnabled": bool(pick("lexiconEnabled", True)),
+        "lexiconAutoUpdate": bool(pick("lexiconAutoUpdate", True)),
+        "lexiconIntervalHours": max(1, min(168, int(pick("lexiconIntervalHours", 24) or 24))),
+        "lexiconSkipRisky": bool(pick("lexiconSkipRisky", True)),
+        "lexiconExclude": [str(x).strip() for x in (pick("lexiconExclude", []) or []) if str(x).strip()],
         "searchAllSources": bool(pick("searchAllSources", True)),
         "searchLimit": max(0, min(50, int(pick("searchLimit", 0) or 0))),
         "pinyinSearchOn": bool(pick("pinyinSearchOn", True)),
@@ -1048,6 +1063,28 @@ def _cat_words():
     return w
 
 
+def _word_in(low, wl):
+    """单个词是否命中文本（low 已小写）。
+    纯 ASCII 短词（av / r18）按词边界匹配，避免 av 命中 have、brave 这类英文单词。"""
+    if not wl:
+        return False
+    if all(ord(ch) < 128 for ch in wl) and len(wl) <= 3:
+        return bool(re.search(r"(?<![a-z0-9])" + re.escape(wl) + r"(?![a-z0-9])", low))
+    return wl in low
+
+
+def _words_hit(text, words):
+    """文本是否命中给定词表（短英文按词边界，中文按子串）"""
+    low = str(text or "").lower()
+    if not low:
+        return False
+    for w in words or ():
+        wl = str(w or "").strip().lower()
+        if wl and _word_in(low, wl):
+            return True
+    return False
+
+
 def bad_cat_item(s):
     """列表/搜索里的条目：type_name 缺失或占位符时不判命中（只有明确命中词库才过滤）"""
     if not _f.get("filter_on", True) or not _f.get("cats_on", True):
@@ -1055,8 +1092,20 @@ def bad_cat_item(s):
     s = str(s or "").strip()
     if not s or _f["placeholder"].match(s):
         return False
-    low = s.lower()
-    return any(w in low for w in _cat_words())
+    if _words_hit(s, _cat_words()):
+        return True
+    return _lex_on("cat") and lex_hit(s)
+
+
+def _lex_on(kind=None):
+    """未成年保护词库是否参与该类过滤：跟随屏蔽总开关 + 对应层开关（分类 / 标题详情）"""
+    if not _f.get("lex_on", True) or not _f.get("filter_on", True):
+        return False
+    if kind == "cat":
+        return bool(_f.get("cats_on", True))
+    if kind in ("title", "detail"):
+        return bool(_f.get("titles_on", True))
+    return True
 
 
 def bad_title(s):
@@ -1067,7 +1116,9 @@ def bad_title(s):
     if not _f.get("titles_on", True):    # 开关关闭：标题不做二次过滤
         return False
     low = str(s).lower()
-    return any(w in low for w in _f["titles"])
+    if _words_hit(low, _f["titles"]):
+        return True
+    return _lex_on("title") and lex_hit(s)
 
 
 # 详情页参与屏蔽的字段：简介、一句话简介、演员、导演、编剧、地区、语言、备注、标签、分类
@@ -1102,20 +1153,14 @@ def _detail_words():
 
 def _word_hit(text, words=None):
     """文本是否命中屏蔽词库。
-    纯 ASCII 短词（av / r18）按词边界匹配，避免 av 命中 have、brave 这类英文单词。"""
+    纯 ASCII 短词（av / r18）按词边界匹配，避免 av 命中 have、brave 这类英文单词。
+    words=None 表示按「本端词库」判定，此时未成年保护词库也一起参与（搜索词 / 自检同规则）。"""
     low = str(text or "").lower()
     if not low:
         return False
-    for w in (words if words is not None else (list(_cat_words()) + list(_f["titles"]))):
-        wl = str(w or "").strip().lower()
-        if not wl:
-            continue
-        if all(ord(ch) < 128 for ch in wl) and len(wl) <= 3:
-            if re.search(r"(?<![a-z0-9])" + re.escape(wl) + r"(?![a-z0-9])", low):
-                return True
-        elif wl in low:
-            return True
-    return False
+    if words is None and _lex_on() and lex_hit(text):
+        return True
+    return _words_hit(low, words if words is not None else (list(_cat_words()) + list(_f["titles"])))
 
 
 def bad_video(v, deep=False):
@@ -1136,6 +1181,8 @@ def bad_video(v, deep=False):
     blob = " ".join(str(v.get(k) or "") for k in BAD_DETAIL_FIELDS)
     if not blob.strip():
         return False
+    if _lex_on("detail") and lex_hit(blob):
+        return True
     low = blob.lower()
     return any(w in low for w in _detail_words())
 
@@ -3597,6 +3644,8 @@ API_INDEX = [
     ("POST", "/api/line/probe", "播放线路测速 {urls:[...]}：并发探测可用性/耗时/跳转，用于挑选优质线路"),
     ("GET", "/api/wordsync", "屏蔽词自动同步状态：开关、自动补进的词、忽略名单、扫描日志"),
     ("POST", "/api/wordsync", "屏蔽词自动同步操作 {action: on|off|scan|del|clear|restore|promote}"),
+    ("GET", "/api/lex", "未成年保护词库状态：版本(内容 sha) / 生效词数 / 更新时间 / 下次检查 / 各来源"),
+    ("POST", "/api/lex", "未成年保护词库操作 {action: on|off|auto|hours|skip|exclude|update}"),
     ("GET", "/agg", "聚合采集源（苹果 CMS 标准接口，LunaTV / 飞牛影视 / TVBox 当普通源用）"),
     ("GET", "/cms/<key>", "单个片源的过滤中转（机顶盒实际请求的就是这个）"),
 ]
@@ -4802,6 +4851,388 @@ def _agg_sub_ok(name, grp):
     if _agg_filtering() and any(w.upper() in up for w in AGG_SUB_ADULT):
         return False
     return True
+
+
+# ---------------- 未成年保护词库（GitHub 开源词库 + 自动更新） ----------------
+# 3032 / 3035 主要给未成年在手机、电脑、电视上看，手工词库难免有漏。
+# 这里订阅 GitHub 开源词库，只取「色情 / 色情类型 / 暴恐 / 涉枪涉爆」四类
+# （政治、民生等类别与内容过滤无关，一律不取），编译成一份只读词表参与
+# 「分类 / 标题 / 详情」三层过滤：
+#   · 词表存 cache 目录（lex/words.json + lex/meta.json），不写进 config.json：
+#     既能整体重下，也不会污染手工词库（word_sync 只搬 categories/titles）
+#   · 后台线程按间隔抽查，上游内容 sha 变了才重建词表并刷新分类树/缓存
+#   · 管理页能看到版本（内容 sha 前 10 位）、生效词数、更新时间、下次检查、各来源状态
+LEX_DIR = os.path.join(CACHE_DIR, "lex")
+LEX_WORDS_FILE = os.path.join(LEX_DIR, "words.json")
+LEX_META_FILE = os.path.join(LEX_DIR, "meta.json")
+LEX_REPO = "konsheng/Sensitive-lexicon"
+LEX_BRANCH = "main"
+LEX_TIMEOUT = 25
+LEX_BOOT_DELAY = 45           # 启动先让聚合建树，稍后再检查词库
+LEX_SOURCES = [
+    {"id": "porn", "name": "色情词库", "file": "色情词库.txt"},
+    {"id": "ptype", "name": "色情类型", "file": "色情类型.txt"},
+    {"id": "viol", "name": "暴恐词库", "file": "暴恐词库.txt"},
+    {"id": "gun", "name": "涉枪涉爆", "file": "涉枪涉爆.txt"},
+]
+# 容易误伤正常影视剧的词：默认不参与标题 / 详情匹配（分类名匹配仍用全量词表）
+LEX_SKIP = {"按摩", "偷拍", "自拍", "写真", "丝袜", "大波"}
+_lex = {"raw": [], "words": [], "re": None, "re_title": None, "skipped": 0,
+        "meta": {}, "running": False, "log": [], "lock": threading.Lock()}
+
+
+def lex_log(text):
+    with _lex["lock"]:
+        _lex["log"] = (_lex["log"] + [{"t": time.time(), "text": str(text)[:180]}])[-20:]
+    print("[lex] %s" % text, flush=True)
+
+
+def lex_urls(fn):
+    """上游地址：官方 raw 优先，其次几个常用加速镜像（国内直连 raw 经常断）"""
+    q = urllib.parse.quote(fn)
+    raw = "https://raw.githubusercontent.com/%s/%s/Vocabulary/%s" % (LEX_REPO, LEX_BRANCH, q)
+    out = [raw]
+    for m in ("https://ghfast.top/", "https://gh-proxy.com/", "https://ghproxy.net/"):
+        out.append(m + raw)
+    out.append("https://cdn.jsdelivr.net/gh/%s@%s/Vocabulary/%s" % (LEX_REPO, LEX_BRANCH, q))
+    out.append("https://raw.gitmirror.com/%s/%s/Vocabulary/%s" % (LEX_REPO, LEX_BRANCH, q))
+    return out
+
+
+def lex_fetch(fn):
+    """取一个词库文件：任一地址成功即返回，全失败抛最后一个错误"""
+    last = None
+    for u in lex_urls(fn):
+        try:
+            req = urllib.request.Request(u, headers={
+                "User-Agent": "tvbox-guard/%s" % ADMIN_VER, "Accept-Encoding": "identity"})
+            with urllib.request.urlopen(req, timeout=LEX_TIMEOUT) as r:
+                b = r.read()
+            if len(b) < 64:
+                raise IOError("内容太短(%d)" % len(b))
+            s = b.decode("utf-8", "ignore")
+            if "<html" in s[:300].lower():
+                raise IOError("返回的是网页，不是词库")
+            return s
+        except Exception as e:
+            last = e
+    raise IOError(str(last)[:80] if last else "没有可用地址")
+
+
+def lex_compile(raw):
+    """把原始词表编译成正则：中文子串匹配，纯英文/数字按词边界匹配（av 不会命中 have）"""
+    ws, seen = [], set()
+    for w in raw:
+        lw = str(w or "").strip().lower()
+        if not lw or len(lw) < 2 or lw in seen:
+            continue
+        seen.add(lw)
+        ws.append(lw)
+    skip = set(LEX_SKIP) if _f.get("lex_skip", True) else set()
+    skip |= {str(x).strip().lower() for x in (_f.get("lex_ex") or []) if str(x).strip()}
+
+    def build(items):
+        parts = []
+        for w in sorted(items, key=len, reverse=True):
+            if all(ord(ch) < 128 for ch in w):
+                parts.append(r"(?<![a-z0-9])" + re.escape(w) + r"(?![a-z0-9])")
+            else:
+                parts.append(re.escape(w))
+        try:
+            return re.compile("|".join(parts), re.I) if parts else None
+        except Exception:
+            return None
+
+    with _lex["lock"]:
+        _lex["raw"] = ws
+        _lex["words"] = [w for w in ws if w not in skip]
+        _lex["re"] = build(ws)                                  # 分类名：全量
+        _lex["re_title"] = build([w for w in ws if w not in skip])   # 标题/详情：跳过易误伤词
+        _lex["skipped"] = len(ws) - len(_lex["words"])
+    return len(_lex["words"])
+
+
+def lex_hit(text, kind=None):
+    """文本是否命中未成年保护词库；kind='cat' 用全量词表，其它用「跳过易误伤词」的词表"""
+    s = str(text or "")
+    if not s:
+        return False
+    rx = _lex.get("re") if kind == "cat" else (_lex.get("re_title") or _lex.get("re"))
+    if rx is None:
+        return False
+    try:
+        if rx.search(s):
+            _stats["lexHits"] = int(_stats.get("lexHits") or 0) + 1
+            return True
+    except Exception:
+        return False
+    return False
+
+
+def lex_words_hit(text, limit=8):
+    """命中的词（管理页「拦截测试」展示用），最多 limit 个"""
+    rx = _lex.get("re_title")
+    s = str(text or "")
+    if rx is None or not s:
+        return []
+    out = []
+    try:
+        for m in rx.finditer(s):
+            w = m.group(0)
+            if w.lower() not in [x.lower() for x in out]:
+                out.append(w)
+                if len(out) >= limit:
+                    break
+    except Exception:
+        return out
+    return out
+
+
+def _atomic_json(path, data):
+    tmp = path + ".tmp"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as fp:
+            json.dump(data, fp, ensure_ascii=False)
+        os.replace(tmp, path)
+        return True
+    except Exception as e:
+        print("[lex] 写入 %s 失败: %s" % (path, str(e)[:80]), flush=True)
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+        return False
+
+
+def lex_state_load():
+    """本地词库状态：meta.json + words.json（含各来源词，单源失败时沿用上次的）"""
+    st = {}
+    try:
+        with open(LEX_META_FILE, encoding="utf-8") as fp:
+            d = json.load(fp)
+        if isinstance(d, dict):
+            st.update(d)
+    except Exception:
+        pass
+    try:
+        with open(LEX_WORDS_FILE, encoding="utf-8") as fp:
+            d = json.load(fp)
+        if isinstance(d, dict):
+            st["srcWords"] = d.get("srcWords") or {}
+            st.setdefault("ver", d.get("ver") or "")
+            st.setdefault("updated", d.get("updated") or 0)
+    except Exception:
+        pass
+    return st
+
+
+def lex_state_save(meta):
+    m = dict(meta or {})
+    sw = m.pop("srcWords", {}) or {}
+    words = []
+    for vs in sw.values():
+        words.extend([str(x).strip() for x in (vs or []) if str(x).strip()])
+    _atomic_json(LEX_WORDS_FILE, {"ver": m.get("ver") or "", "updated": m.get("updated") or 0,
+                                  "words": words, "srcWords": sw})
+    _atomic_json(LEX_META_FILE, m)
+
+
+def _lex_caches_clear():
+    """词表变了：分类页 / 搜索 / 聚合内存池都按旧规则生成过，全部丢弃并后台重建分类树"""
+    try:
+        with _cms_lock:
+            _cms_cache.clear()
+        with _search_lock:
+            _search_cache.clear()
+        with _agg["lock"]:
+            _agg["pool"].clear()
+    except Exception:
+        pass
+    try:
+        threading.Thread(target=agg_build, kwargs={"force": True}, daemon=True).start()
+    except Exception as e:
+        print("[lex] 重建分类树失败: %s" % str(e)[:60], flush=True)
+
+
+def lex_load():
+    """启动时载入本地词表（没有就等首次自动更新）"""
+    st = lex_state_load()
+    _lex["meta"] = st
+    raw = [w for vs in (st.get("srcWords") or {}).values() for w in (vs or [])]
+    if not raw:
+        try:
+            with open(LEX_WORDS_FILE, encoding="utf-8") as fp:
+                d = json.load(fp)
+            raw = d.get("words") if isinstance(d, dict) else []
+        except Exception:
+            raw = []
+    n = lex_compile(raw or [])
+    if n:
+        print("[lex] 载入词库 %d 词 · 版本 %s · 更新 %s" % (
+            n, st.get("ver") or "-",
+            time.strftime("%m-%d %H:%M", time.localtime(float(st.get("updated") or 0)))
+            if st.get("updated") else "-"), flush=True)
+    else:
+        print("[lex] 还没有本地词库，等首次自动更新", flush=True)
+    return n
+
+
+def lex_update(force=False, why="auto"):
+    """检查并更新词库：下载四个来源 → 编译 → 落盘 → 必要时刷新缓存"""
+    with _lex["lock"]:
+        if _lex.get("running"):
+            return {"ok": False, "error": "正在更新词库，请稍候"}
+        _lex["running"] = True
+    t0 = time.time()
+    try:
+        old = lex_state_load()
+        old_src = {x.get("id"): x for x in (old.get("sources") or []) if isinstance(x, dict)}
+        prev = {}
+        for k, v in (old.get("srcWords") or {}).items():
+            prev[k] = [str(x).strip() for x in (v or []) if str(x).strip()]
+        srcs, raw, changed, fails = [], [], [], []
+        for s in LEX_SOURCES:
+            it = {"id": s["id"], "name": s["name"], "file": s["file"],
+                  "ok": False, "count": 0, "bytes": 0, "sha": ""}
+            try:
+                txt = lex_fetch(s["file"])
+                ws = [x.strip() for x in txt.replace("\r", "").split("\n") if x.strip()]
+                body = txt.encode("utf-8", "ignore")
+                sha = hashlib.sha1(body).hexdigest()[:10]
+                it.update({"ok": True, "count": len(ws), "bytes": len(body), "sha": sha})
+                prev[s["id"]] = ws
+                raw.extend(ws)
+                if (old_src.get(s["id"]) or {}).get("sha") != sha:
+                    changed.append(s["name"])
+            except Exception as e:
+                it["error"] = str(e)[:80]
+                it["count"] = len(prev.get(s["id"]) or [])
+                it["sha"] = (old_src.get(s["id"]) or {}).get("sha") or ""
+                it["cached"] = True
+                raw.extend(prev.get(s["id"]) or [])
+                fails.append(s["name"])
+                lex_log("%s 更新失败：%s（沿用上次的词）" % (s["name"], it["error"]))
+            srcs.append(it)
+        if not raw:
+            lex_log("检查失败：四个来源都没取到内容")
+            return {"ok": False, "error": "所有来源都取不到内容（网络或镜像不可用）",
+                    "sources": srcs}
+        n = lex_compile(raw)
+        ver = hashlib.sha1("\n".join(sorted({str(x).lower() for x in raw})).encode()).hexdigest()[:10]
+        now = time.time()
+        meta = {"ver": ver, "count": n,
+                "updated": now if (changed or not old.get("updated")) else float(old.get("updated") or now),
+                "checked": now, "sources": srcs, "failed": fails, "srcWords": prev,
+                "bytes": sum(int(x.get("bytes") or 0) for x in srcs)}
+        lex_state_save(meta)
+        _lex["meta"] = lex_state_load()
+        lex_log("%s检查完成 · 版本 %s · %d 词%s%s" % (
+            "手动" if why == "manual" else "自动", ver, n,
+            (" · 更新：" + "、".join(changed)) if changed else " · 上游无变化",
+            (" · 失败：" + "、".join(fails)) if fails else ""))
+        if changed:
+            _lex_caches_clear()
+        return {"ok": True, "ver": ver, "count": n, "changed": changed, "failed": fails,
+                "sources": srcs, "sec": round(time.time() - t0, 1)}
+    except Exception as e:
+        lex_log("更新异常：%s" % str(e)[:100])
+        return {"ok": False, "error": str(e)[:120]}
+    finally:
+        with _lex["lock"]:
+            _lex["running"] = False
+
+
+def lex_due():
+    h = max(1, min(168, int(_f.get("lex_hours") or 24)))
+    last = float((_lex.get("meta") or {}).get("checked") or 0)
+    return (not last) or (time.time() - last >= h * 3600)
+
+
+def lex_status():
+    m = _lex.get("meta") or {}
+    h = max(1, min(168, int(_f.get("lex_hours") or 24)))
+    upd, chk = float(m.get("updated") or 0), float(m.get("checked") or 0)
+    srcs = [{"id": x.get("id"), "name": x.get("name"), "ok": bool(x.get("ok")),
+             "count": int(x.get("count") or 0), "bytes": int(x.get("bytes") or 0),
+             "sha": x.get("sha") or "", "error": x.get("error") or "",
+             "cached": bool(x.get("cached"))}
+            for x in (m.get("sources") or []) if isinstance(x, dict)]
+    return {"ok": True,
+            "on": bool(_f.get("lex_on", True)), "auto": bool(_f.get("lex_auto", True)),
+            "hours": h, "skipRisky": bool(_f.get("lex_skip", True)),
+            "exclude": list(_f.get("lex_ex") or []),
+            "repo": "%s/%s" % (LEX_REPO, "%s/Vocabulary/" % LEX_BRANCH),
+            "ver": m.get("ver") or "", "count": int(m.get("count") or 0),
+            "effective": len(_lex.get("words") or []), "skipped": int(_lex.get("skipped") or 0),
+            "raw": len(_lex.get("raw") or []),
+            "updated": upd, "checked": chk,
+            "nextIn": max(0, int(chk + h * 3600 - time.time())) if chk else 0,
+            "running": bool(_lex.get("running")),
+            "hits": int(_stats.get("lexHits") or 0),
+            "bytes": int(m.get("bytes") or 0),
+            "sources": srcs,
+            "log": list(_lex.get("log") or [])[-10:]}
+
+
+def lex_rebuild():
+    """只按当前「跳过/排除」设置重新编译本地词表（不联网）"""
+    st = lex_state_load()
+    raw = [w for vs in (st.get("srcWords") or {}).values() for w in (vs or [])]
+    if not raw:
+        try:
+            with open(LEX_WORDS_FILE, encoding="utf-8") as fp:
+                d = json.load(fp)
+            raw = d.get("words") if isinstance(d, dict) else []
+        except Exception:
+            raw = []
+    n = lex_compile(raw or [])
+    _lex_caches_clear()
+    return n
+
+
+def lex_action(body):
+    b = body or {}
+    act = str(b.get("action") or "status").strip().lower()
+    out = {"ok": True}
+    if act in ("on", "off"):
+        save_config({"lexiconEnabled": act == "on"})
+        lex_log("未成年保护词库已%s" % ("启用" if act == "on" else "关闭"))
+    elif act == "auto":
+        save_config({"lexiconAutoUpdate": bool(b.get("on", True))})
+        lex_log("自动更新已%s" % ("开启" if b.get("on", True) else "关闭"))
+    elif act == "hours":
+        save_config({"lexiconIntervalHours": b.get("hours")})
+        lex_log("检查间隔改为 %d 小时" % int(_f.get("lex_hours") or 24))
+    elif act == "skip":
+        save_config({"lexiconSkipRisky": bool(b.get("on", True))})
+        n = lex_rebuild()
+        lex_log("易误伤词%s，生效 %d 词" % ("已跳过" if b.get("on", True) else "已参与匹配", n))
+    elif act == "exclude":
+        save_config({"lexiconExclude": b.get("words") or []})
+        n = lex_rebuild()
+        lex_log("自定义排除已保存，生效 %d 词" % n)
+    elif act in ("update", "check"):
+        out = lex_update(force=True, why="manual")
+    st = lex_status()
+    st.update({k: v for k, v in out.items() if k in ("changed", "failed", "sec", "error")})
+    if "ok" in out:
+        st["ok"] = out["ok"]
+    return st
+
+
+def lex_loop():
+    """后台线程：按间隔检查上游；关掉「自动更新」只是不查，词表照旧生效"""
+    time.sleep(LEX_BOOT_DELAY)
+    while True:
+        try:
+            if _f.get("lex_auto", True) and lex_due():
+                r = lex_update(why="auto")
+                if not r.get("ok"):
+                    print("[lex] 自动检查未成功: %s" % str(r.get("error"))[:80], flush=True)
+        except Exception as e:
+            print("[lex] loop error:", e, flush=True)
+        time.sleep(300)
 
 
 # ---------------- 屏蔽词自动同步（word_sync）：两个实例共用一个词库 ----------------
@@ -6047,6 +6478,7 @@ class Handler(BaseHTTPRequestHandler):
                                        "error": str(e)[:80]})
             if p.path == "/health":
                 return self._json({"ok": True, "cats": len(_f["cats"]), "titles": len(_f["titles"]),
+                                   "lex": len(_lex.get("words") or []),
                                    "sources": len(sources_cached())})
             if p.path == "/api/status":
                 mm = month_rec()
@@ -6061,6 +6493,11 @@ class Handler(BaseHTTPRequestHandler):
                                    "sourcesEnabled": len([k for k in sources_cached() if not src_off(k)]),
                                    "blocked": _stats["blocked"], "requests": _stats["requests"],
                                    "blockedCat": _stats["bcat"], "blockedTitle": _stats["btitle"],
+                                   "lexHits": int(_stats.get("lexHits") or 0),
+                                   "lexOn": bool(_f.get("lex_on", True)),
+                                   "lexVer": str((_lex.get("meta") or {}).get("ver") or ""),
+                                   "lexCount": len(_lex.get("words") or []),
+                                   "lexUpdated": float((_lex.get("meta") or {}).get("updated") or 0),
                                    "statsSince": _stats_p["since"], "statsMonth": stats_month_key(),
                                    "monthCat": mm["cat"], "monthTitle": mm["title"],
                                    "monthHit": mm["hit"], "monthMiss": mm["miss"],
@@ -6239,6 +6676,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(sh_snapshot())
             if p.path == "/api/wordsync":
                 return self._json(ws_status())
+            if p.path == "/api/lex":
+                return self._json(lex_status())
             if p.path in ("/hgplay", "/hgplay.m3u8"):
                 return self.handle_hgplay(qs)
             if p.path.startswith("/custom/"):
@@ -6293,6 +6732,9 @@ class Handler(BaseHTTPRequestHandler):
             if p.path == "/api/wordsync":
                 # 屏蔽词自动同步：{action: status|on|off|scan|del|clear|restore|promote|promoteone, w?}
                 return self._json(ws_action(body))
+            if p.path == "/api/lex":
+                # 未成年保护词库：{action: status|on|off|auto|hours|skip|exclude|update, hours?, on?, words?}
+                return self._json(lex_action(body))
             if p.path == "/api/customsrc":
                 # 整表覆盖：前端传 {items:[{id,name,api,type,enabled,order}...]}
                 items = body.get("items") if isinstance(body.get("items"), list) else None
@@ -6673,12 +7115,21 @@ class Handler(BaseHTTPRequestHandler):
             if hit:
                 seen.add(wll)
                 words.append(wl)
+        # 未成年保护词库命中的词也列出来，方便确认是「词库补的」还是「手工词库」
+        lex_words = []
+        if _lex_on():
+            for w in lex_words_hit(t, 12):
+                lex_words.append(w)
+                if w.lower() not in seen:
+                    seen.add(w.lower())
+                    words.append(w)
         layer = "分类" if cat_hit else ("标题" if title_hit else ("详情" if deep_hit else ""))
         return self._json({"ok": True, "filterOn": on,
                            "catOn": bool(_f.get("cats_on", True)),
                            "titleOn": bool(_f.get("titles_on", True)),
+                           "lexOn": bool(_f.get("lex_on", True)),
                            "hit": bool(cat_hit or title_hit or deep_hit),
-                           "layer": layer, "words": words[:40]})
+                           "layer": layer, "words": words[:40], "lexWords": lex_words})
 
     def handle_test(self, q):
         if not q:
@@ -7374,6 +7825,7 @@ if __name__ == "__main__":
     sh_load()
     acq_load()
     agg_ids_load()
+    lex_load()          # 未成年保护词库（没下过就先空着，后台线程会去拉）
     # 载入的分类映射里可能留着上次已被停用的源，先摘掉（不重建树，重建交给下面的后台线程）
     try:
         agg_src_prune(rebuild=False)
@@ -7388,6 +7840,7 @@ if __name__ == "__main__":
     threading.Thread(target=warm_loop, daemon=True).start()
     threading.Thread(target=acq_loop, daemon=True).start()
     threading.Thread(target=cache_loop, daemon=True).start()   # 每天按容量/保留期自动清理
+    threading.Thread(target=lex_loop, daemon=True).start()     # 未成年保护词库：按间隔检查 GitHub 更新
     # 启动后重建一次分类树：顺带把各源父子关系灌进缓存，分类页首次访问不用现拉 ac=class
     threading.Thread(target=agg_build, kwargs={"force": True}, daemon=True).start()
     print("tvbox-guard listening on 0.0.0.0:%d" % LISTEN_PORT, flush=True)
