@@ -18,7 +18,7 @@ LUNA = os.environ.get("LUNA_BASE", "http://192.168.3.100:3030")
 SELF = os.environ.get("SELF_BASE", "http://192.168.3.100:3032")
 LISTEN_PORT = int(os.environ.get("GUARD_PORT", "3032"))
 CONFIG_PATH = os.environ.get("GUARD_CONFIG", "/app/config.json")
-ADMIN_VER = "v2.12"
+ADMIN_VER = "v2.13"
 START_TS = time.time()
 try:
     SELF_HOST = (urllib.parse.urlsplit(SELF).hostname or "").strip()
@@ -1049,6 +1049,58 @@ def bad_title(s):
         return False
     low = str(s).lower()
     return any(w in low for w in _f["titles"])
+
+
+# 详情页参与屏蔽的字段：简介、一句话简介、演员、导演、编剧、地区、语言、备注、标签、分类
+BAD_DETAIL_FIELDS = ("vod_content", "vod_blurb", "vod_actor", "vod_director",
+                     "vod_writer", "vod_area", "vod_lang", "vod_remarks",
+                     "vod_tag", "vod_class")
+
+
+_dw_cache = {"key": None, "words": []}
+
+
+def _detail_words():
+    """详情长文本用的词：标题词库 + 分类词库里的中文词。
+    纯 ASCII 短词（av / r18）在英文长句里会误伤（have、brave），详情不参与。"""
+    key = (tuple(_f.get("titles") or []), tuple(_f.get("cats") or []))
+    if _dw_cache["key"] == key:
+        return _dw_cache["words"]
+    out, seen = [], set()
+    for w in list(key[0]) + list(key[1]):
+        w = str(w or "").strip()
+        lw = w.lower()
+        if not lw or lw in seen:
+            continue
+        if all(ord(ch) < 128 for ch in w) and len(w) <= 3:
+            continue
+        seen.add(lw)
+        out.append(lw)
+    _dw_cache["key"] = key
+    _dw_cache["words"] = out
+    return out
+
+
+def bad_video(v, deep=False):
+    """分类 / 标题 / 详情，只要有一项命中就屏蔽。
+    deep=True 用于详情接口与详情兜底：简介、演员、导演、地区、备注等长文本一起查。"""
+    if not isinstance(v, dict):
+        return False
+    if bad_cat_item(v.get("type_name") or ""):
+        return True
+    if bad_title(v.get("vod_name") or ""):
+        return True
+    if bad_cat_item(v.get("vod_class") or ""):     # 有的源把分类塞在 vod_class
+        return True
+    if not deep:
+        return False
+    if not (_f.get("filter_on", True) and _f.get("titles_on", True)):
+        return False
+    blob = " ".join(str(v.get(k) or "") for k in BAD_DETAIL_FIELDS)
+    if not blob.strip():
+        return False
+    low = blob.lower()
+    return any(w in low for w in _detail_words())
 
 
 _cookie = {"v": None}
@@ -4034,7 +4086,7 @@ def merge_search(base_key, query, targets=None, limit=None, min_targets=2, cap=8
             if bad_cat_item(v.get("type_name") or ""):
                 bump("cat", 1)
                 continue
-            if bad_title(v.get("vod_name") or ""):
+            if bad_video(v):
                 bump("title", 1)
                 continue
             if not _relevant(v):             # 片名与搜索词无关（上游拆词模糊匹配）→ 不显示
@@ -4132,7 +4184,8 @@ def merge_detail(query, ids_raw, timeout=25):
             if bad_cat_item(v.get("type_name") or ""):
                 bump("cat", 1)
                 continue
-            if bad_title(v.get("vod_name") or ""):
+            # 详情接口：分类 / 标题 / 简介 / 演员 / 导演 / 地区 / 备注，任一命中即剔除
+            if bad_video(v, deep=True):
                 bump("title", 1)
                 continue
             v["vod_id"] = _agg_id_pack(k, v.get("vod_id"))
@@ -4917,9 +4970,8 @@ def agg_cat_pool(tid, flt=None, force=False):
             continue
         if not src_on(item_src(v)):     # 抓取途中源被停用：结果同样丢弃
             continue
-        # 内容屏蔽：以前只在单源中转 /cms 与搜索里过滤，聚合分类页直接放行，
-        # 导致 agg 模式下 3032/3035 都「开了屏蔽也过滤不了」。这里按分类名 + 片名再滤一次。
-        if bad_cat_item(v.get("type_name") or "") or bad_title(v.get("vod_name") or ""):
+        # 内容屏蔽：分类 / 标题 / 简介 / 演员 / 导演 / 地区 / 备注任一命中即剔除
+        if bad_video(v, deep=True):
             blocked += 1
             continue
         # 归属校验：某源把片标成别的产地/类型时，从本类剔除它的这条线路。
@@ -5013,8 +5065,7 @@ def agg_detail_page(ids_raw, ac="videolist"):
     try:
         lst = out.get("list") or []
         kept = [v for v in lst if isinstance(v, dict)
-                and not bad_cat_item(v.get("type_name") or "")
-                and not bad_title(v.get("vod_name") or "")]
+                and not bad_video(v, deep=True)]
         if len(kept) != len(lst):
             out["list"] = kept
             out["total"] = len(kept)
@@ -5426,7 +5477,7 @@ def cms_build(key, query, meta, cacheable=True, timeout=15):
             kept = [v for v in data["list"]
                     if not isinstance(v, dict) or not bad_cat_item(v.get("type_name") or "")]
             kept2 = [v for v in kept
-                     if not isinstance(v, dict) or not bad_title(v.get("vod_name") or "")]
+                     if not isinstance(v, dict) or not bad_video(v, deep=True)]
             if cacheable:
                 bump_key(ck[0] + "|" + ck[1] + "|list", "cat", b - len(kept))
                 bump_key(ck[0] + "|" + ck[1] + "|list", "title", len(kept) - len(kept2))
@@ -6182,7 +6233,7 @@ class Handler(BaseHTTPRequestHandler):
                 d = json.loads(urllib.request.urlopen(req, timeout=15).read().decode("utf-8", "ignore"))
                 lst = d.get("list") or []
                 kept = [v for v in lst
-                        if not bad_cat_item(v.get("type_name") or "") and not bad_title(v.get("vod_name") or "")]
+                        if not bad_video(v, deep=True)]
                 return {"name": meta["name"], "raw": len(lst), "kept": len(kept)}
             except Exception:
                 return {"name": meta["name"], "raw": 0, "kept": 0}
@@ -6396,8 +6447,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 d = _upstream_json(meta, "ac=videolist&wd=" + wq, 8)
                 lst = d.get("list") or []
-                kept = [v for v in lst if not bad_cat_item(v.get("type_name") or "")
-                        and not bad_title(v.get("vod_name") or "")]
+                kept = [v for v in lst if not bad_video(v, deep=True)]
                 return {"key": k, "name": meta.get("name") or k,
                         "raw": len(lst), "kept": len(kept)}
             except Exception:
