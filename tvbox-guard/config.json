@@ -175,6 +175,8 @@
   "filterEnabled": true,
   "searchAllSources": true,
   "searchLimit": 0,
+  "pinyinSearchOn": true,
+  "pinyinAliases": [],
   "aggEnabled": true,
   "aggBrowseSources": 8,
   "aggSearchSources": 0,

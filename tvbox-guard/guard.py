@@ -18,7 +18,7 @@ LUNA = os.environ.get("LUNA_BASE", "http://192.168.3.100:3030")
 SELF = os.environ.get("SELF_BASE", "http://192.168.3.100:3032")
 LISTEN_PORT = int(os.environ.get("GUARD_PORT", "3032"))
 CONFIG_PATH = os.environ.get("GUARD_CONFIG", "/app/config.json")
-ADMIN_VER = "v2.9"
+ADMIN_VER = "v2.10"
 START_TS = time.time()
 try:
     SELF_HOST = (urllib.parse.urlsplit(SELF).hostname or "").strip()
@@ -47,7 +47,7 @@ _f = {"cats": list(DEFAULT_CATS), "titles": list(DEFAULT_TITLES),
       "src_limit": 0, "src_active": "", "tmdb_on": True,
       "fo_on": True, "fo_thresh": 3, "fo_list": [],
       "cats_on": True, "titles_on": True, "filter_on": True,
-      "search_all": True, "search_limit": 0,
+      "search_all": True, "search_limit": 0, "pinyin_on": True, "pinyin_aliases": [],
       "agg_on": True, "agg_browse": 8, "agg_search": 0, "agg_tvbox": False, "agg_tvsub": False,
       # TVBOX 下发模式：all=全部普通源 / agg=只下发聚合源 / agg_n=聚合源+前 N 个普通源
       "tvbox_mode": "all", "tvbox_extra": 5,
@@ -762,6 +762,20 @@ def apply_config(c):
     # 注意：聚合树保留全部细分类的逻辑由 OPEN_MODE 独立控制，与此处开关无关。
     _f["search_all"] = bool(c.get("searchAllSources", True))
     _f["search_limit"] = max(0, min(50, int(c.get("searchLimit") or 0)))
+    # 拼音搜索：总开关 + 用户自定义别名（{alias,word,note}）
+    _f["pinyin_on"] = bool(c.get("pinyinSearchOn", True))
+    _aliases = []
+    for a in (c.get("pinyinAliases") or []):
+        if isinstance(a, dict):
+            al = str(a.get("alias") or "").strip().lower()
+            wd = str(a.get("word") or "").strip()
+            if al and wd:
+                _aliases.append({"alias": al, "word": wd, "note": str(a.get("note") or "").strip()})
+    _f["pinyin_aliases"] = _aliases
+    try:
+        _py_idx["ts"] = 0.0; _py_idx["data"] = {}; _py_idx["pool"] = {}   # 配置变更：拼音索引立即失效重建
+    except Exception:
+        pass
     _f["agg_on"] = bool(c.get("aggEnabled", True))
     _f["agg_browse"] = max(1, min(20, int(c.get("aggBrowseSources") or 8)))
     _f["agg_search"] = max(0, min(50, int(c.get("aggSearchSources") or 0)))
@@ -886,6 +900,8 @@ def save_config(c):
         "filterEnabled": bool(pick("filterEnabled", True)),
         "searchAllSources": bool(pick("searchAllSources", True)),
         "searchLimit": max(0, min(50, int(pick("searchLimit", 0) or 0))),
+        "pinyinSearchOn": bool(pick("pinyinSearchOn", True)),
+        "pinyinAliases": [x for x in (pick("pinyinAliases", []) or []) if isinstance(x, dict)],
         "aggEnabled": bool(pick("aggEnabled", True)),
         "aggBrowseSources": max(1, min(20, int(pick("aggBrowseSources", 8) or 8))),
         "aggSearchSources": max(0, min(50, int(pick("aggSearchSources", 0) or 0))),
@@ -3791,7 +3807,7 @@ def _word_pinyin(word):
             ini.append(ch); full.append(ch)
     return "".join(ini), "".join(full)
 
-_py_idx = {"ts": 0.0, "data": {}}
+_py_idx = {"ts": 0.0, "data": {}, "pool": {}}   # data=回退词库(种子+历史)  pool=聚合池真实片名
 _PY_IDX_TTL = 300
 # 内置种子词库：两端口共享的常见剧名（来自用户实际搜索历史）。
 # 缺它时某端口若没采到对应分类、历史也没搜过，拼音就展开不了（如 3035 的 SMN→赛马娘）。
@@ -3799,14 +3815,34 @@ _PY_SEED = ["多喜一家人", "多喜", "墨然", "斗罗", "赛马娘",
             "明明是配角却被王子宠幸了", "小羊肖恩3怪兽来袭"]
 
 def pinyin_index():
-    """拼音串 → 中文词集合；词库=内置种子 + 搜索历史中文词 + 聚合池片名，5 分钟刷新"""
+    """构建两层拼音索引（5 分钟刷新）：
+       - pool：聚合采集池里真实存在的片名（优先用，结果一定在聚合源内容里）
+       - data：回退词库=内置种子 + 搜索历史中文词（pool 里没有时才用）
+    返回 (pool_idx, fb_idx)。
+    """
     now = time.time()
-    if _py_idx["data"] and now - _py_idx["ts"] < _PY_IDX_TTL:
-        return _py_idx["data"]
-    words = set(_PY_SEED)
+    if _py_idx["pool"] and now - _py_idx["ts"] < _PY_IDX_TTL:
+        return _py_idx["pool"], _py_idx["data"]
+
+    def build(words):
+        idx = {}
+        for w in words:
+            ini, full = _word_pinyin(w)
+            for k in (ini, full):
+                k = k.lower()
+                if len(k) >= 2:
+                    idx.setdefault(k, set()).add(w)
+        return idx
+
+    # 回退词库：内置种子 + 搜索历史中文词
+    fb_words = set(_PY_SEED)
     for w in list(_search_stats.keys()):
         if re.search(r"[\u4e00-\u9fff]", str(w)):
-            words.add(str(w).strip())
+            fb_words.add(str(w).strip())
+    fb_idx = build(fb_words)
+
+    # 聚合池真实片名：只收采集缓存里确实存在的片名
+    pool_words = set()
     try:
         with _agg["lock"]:
             pools = list(_agg["pool"].values())
@@ -3816,22 +3852,27 @@ def pinyin_index():
             for v in (out.get("list") or []):
                 nm = str((v or {}).get("vod_name") or "").strip()
                 if nm and re.search(r"[\u4e00-\u9fff]", nm):
-                    words.add(nm)
+                    pool_words.add(nm)
     except Exception:
         pass
-    idx = {}
-    for w in words:
-        ini, full = _word_pinyin(w)
-        for k in (ini, full):
-            k = k.lower()
-            if len(k) >= 2:
-                idx.setdefault(k, set()).add(w)
-    _py_idx["data"] = idx
+    pool_idx = build(pool_words)
+
+    # 用户自定义别名：alias(拼音/任意缩写) → word(中文片名)，最高优先级，进 pool_idx
+    for a in (_f.get("pinyin_aliases") or []):
+        al = str(a.get("alias") or "").strip().lower()
+        wd = str(a.get("word") or "").strip()
+        if al and wd:
+            pool_idx.setdefault(al, set()).add(wd)
+
+    _py_idx["pool"] = pool_idx
+    _py_idx["data"] = fb_idx
     _py_idx["ts"] = now
-    return idx
+    return pool_idx, fb_idx
 
 def expand_pinyin_query(query):
     """纯字母搜索词用拼音匹配中文片名，命中则替换 wd；返回 (新query, 命中词或None)"""
+    if not _f.get("pinyin_on", True):
+        return query, None                      # 拼音搜索总开关关闭
     try:
         qs = urllib.parse.parse_qs(query, keep_blank_values=True)
     except Exception:
@@ -3846,25 +3887,30 @@ def expand_pinyin_query(query):
     q = re.sub(r"[^a-z0-9]", "", wd.lower())
     if len(q) < 2:
         return query, None
-    idx = pinyin_index()
-    # 精确命中 + 前缀命中一起纳入打分：这样 DX 既能匹配"多喜"(ini=dx)
-    # 也能匹配"多喜一家人"(ini=dxyjr)，再由历史热度挑出用户真正想要的那部。
-    cands = set()
-    for k, ws in idx.items():
-        if k == q or k.startswith(q):
-            cands |= ws
-        if len(cands) > 400:
-            break
-    if not cands:
-        return query, None
     def rank(w):
         s = int((_search_stats.get(w) or {}).get("n") or 0) * 10
         ini, full = _word_pinyin(w)
-        if full.lower() == q: s += 50
-        if ini.lower() == q: s += 30
+        if full.lower() == q: s += 50                       # 全拼精确
+        elif ini.lower() == q: s += 30                      # 首字母精确
+        elif ini.startswith(q) and len(ini) > len(q): s += 40  # 前缀命中且片名更完整→优先完整片名
         s += min(len(w), 12)
         return -s
-    best = sorted(cands, key=rank)[0]
+
+    def pick(idx):
+        """精确命中 + 前缀命中一起纳入打分，取最高分那部。"""
+        cands = set()
+        for k, ws in idx.items():
+            if k == q or k.startswith(q):
+                cands |= ws
+            if len(cands) > 400:
+                break
+        return sorted(cands, key=rank)[0] if cands else None
+
+    pool_idx, fb_idx = pinyin_index()
+    # 先采后搜：聚合池真实片名优先（结果一定在聚合源内容里），池里没有再回退种子/历史词
+    best = pick(pool_idx) or pick(fb_idx)
+    if not best:
+        return query, None
     for key in ("wd", "key"):
         if key in qs:
             qs[key] = [best]
@@ -5535,6 +5581,8 @@ class Handler(BaseHTTPRequestHandler):
                                    "tmdbEnabled": bool(_f.get("tmdb_on", True)),
                                    "searchAllSources": bool(_f.get("search_all", True)),
                                    "searchLimit": int(_f.get("search_limit") or 0),
+                                   "pinyinSearchOn": bool(_f.get("pinyin_on", True)),
+                                   "pinyinAliases": list(_f.get("pinyin_aliases") or []),
                                    "sourceHealthEnabled": bool(_f.get("sh_on", True)),
                                    "sourceHealthInterval": int(_f.get("sh_sec") or 600),
                                    "sourceHealthFail": int(_f.get("sh_fail") or 3),
