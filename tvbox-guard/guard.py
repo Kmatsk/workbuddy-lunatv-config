@@ -18,7 +18,7 @@ LUNA = os.environ.get("LUNA_BASE", "http://192.168.3.100:3030")
 SELF = os.environ.get("SELF_BASE", "http://192.168.3.100:3032")
 LISTEN_PORT = int(os.environ.get("GUARD_PORT", "3032"))
 CONFIG_PATH = os.environ.get("GUARD_CONFIG", "/app/config.json")
-ADMIN_VER = "v2.32"
+ADMIN_VER = "v2.33"
 START_TS = time.time()
 try:
     SELF_HOST = (urllib.parse.urlsplit(SELF).hostname or "").strip()
@@ -5416,6 +5416,7 @@ def agg_build(force=False):
 
     with ThreadPoolExecutor(max_workers=min(16, len(keys))) as ex:
         parts = list(ex.map(one, keys))
+    ok_src = sum(1 for _k, _cls in parts if _cls)
 
     groups = {}     # 大分类名 -> {源 key: 该站顶层 tid}
     subs = {}       # (大分类名, 归一细类名) -> {"cnt": {原名: 次数}, "src": {源: tid}}
@@ -5510,6 +5511,24 @@ def agg_build(force=False):
             cats.append({"type_id": sid, "type_pid": gid, "type_name": raw})
             # 细分类映射：红果按 type_id 查 _HG_CAT_MAP 拿真实 category；这里存分类原始 id
             amap[str(sid)] = {k: str(next(iter(it["src"].values())))}
+    # ---- 结果质量保护（v2.33）----
+    # 容器出网偶发全线超时（v2rayA 节点失效 / IPv6 抖动）时，各源 ac=class 全返回空，
+    # 若直接覆盖，好分类树会被打空、聚合池被连带清空，之后每轮预采集持续 0/0 空跑。
+    # 采集源本来就直连国内、不走代理，网络恢复后自愈即可，不能让一次抖动把数据打没。
+    old_cats = list(_agg.get("cats") or [])
+    if old_cats:
+        old_top = {str(c["type_id"]) for c in old_cats
+                   if c.get("type_id") is not None and not c.get("type_pid")}
+        new_top = {str(c["type_id"]) for c in cats
+                   if c.get("type_id") is not None and not c.get("type_pid")}
+        if (not cats or len(new_top) * 2 < len(old_top)
+                or len(cats) * 2 < len(old_cats)):
+            _agg["ts"] = time.time() - agg_cat_ttl() + 120   # 2 分钟后允许重试重建
+            print("[agg] 分类树重建结果异常：新 %d/旧 %d 个分类，大分类 %d/%d，成功源 %d/%d"
+                  " → 沿用旧树与已有聚合池，2 分钟后重试"
+                  % (len(cats), len(old_cats), len(new_top), len(old_top),
+                     ok_src, len(keys)), flush=True)
+            return
     _agg["cats"] = cats
     _agg["map"] = amap
     _agg["top"] = {str(c["type_id"]) for c in cats if not c.get("type_pid")}
@@ -6049,7 +6068,8 @@ def acq_targets(scope=None, hot=None, maxn=None):
     maxn = int(_f.get("agg_auto_max") if maxn is None else maxn)
     try:
         vis = agg_collect_cats()
-    except Exception:
+    except Exception as e:
+        print("[aggcollect] 分类表读取失败: %s" % str(e)[:80], flush=True)
         vis = []
     tops = [c for c in vis if not c.get("type_pid")]
     subs = [c for c in vis if c.get("type_pid")]
@@ -6107,6 +6127,23 @@ def acq_run(trigger="manual", scope=None, hot=None, maxn=None, budget=None):
             break
         time.sleep(2)
     tgt = acq_targets(scope, hot, maxn)
+    if not tgt:
+        # 分类树被网络抖动打空时：不写 last/log 污染历史，也不等满 3 小时，
+        # 5 分钟后重试；树真的空了顺手触发一次重建，网络恢复即可自愈。
+        print("[aggcollect] 本轮无可用分类（分类树空/正在重建），跳过并 5 分钟后重试", flush=True)
+        with _acq["lock"]:
+            _acq["running"] = False
+            _acq["finished"] = time.time()
+            _acq["next"] = time.time() + 300
+            _acq["dirty"] = True
+        if not (_agg.get("cats") or []):
+            try:
+                threading.Thread(target=agg_build, kwargs={"force": True}, daemon=True).start()
+                print("[aggcollect] 分类树为空，已触发后台重建", flush=True)
+            except Exception as e:
+                print("[aggcollect] 触发重建失败: %s" % str(e)[:60], flush=True)
+        acq_save(True)
+        return
     budget = int(_f.get("agg_auto_budget") if budget is None else budget)
     st = time.time()
     with _acq["lock"]:
