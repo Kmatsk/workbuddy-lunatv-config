@@ -19,7 +19,7 @@ LUNA = os.environ.get("LUNA_BASE", "http://192.168.3.100:3030")
 SELF = os.environ.get("SELF_BASE", "http://192.168.3.100:3032")
 LISTEN_PORT = int(os.environ.get("GUARD_PORT", "3032"))
 CONFIG_PATH = os.environ.get("GUARD_CONFIG", "/app/config.json")
-ADMIN_VER = "v2.45"
+ADMIN_VER = "v2.46"
 START_TS = time.time()
 try:
     SELF_HOST = (urllib.parse.urlsplit(SELF).hostname or "").strip()
@@ -7782,6 +7782,17 @@ class Handler(BaseHTTPRequestHandler):
                             "categories": agg_tvbox_cats(),
                             "filters": agg_filters()})
                 cfg["sites"] = [agg] + cfg["sites"]
+        # 下发站点全是普通 CMS 源（type=1）时，删掉 CatVodSpider 的 JAR 字段：
+        # 它的地址指向 ghproxy.vip，在国内盒子上经常整段 30s 超时（实测 .126 一直转圈没内容），
+        # 只有 type=3（走 jar 的站点）才需要它。
+        def _need_jar(_x):
+            try:
+                return int(_x.get("type") or 1) == 3
+            except Exception:
+                return False
+        if not any(_need_jar(x) for x in (cfg.get("sites") or [])):
+            for _k in ("spider", "spider_url", "spider_md5", "spider_ip_access_warning"):
+                cfg.pop(_k, None)
         cfg["wallpaper"] = SELF + "/logo.png?t=" + str(logo_updated() or int(time.time()))
         # 搜索建议桥（NAS 443）的域名解析写进订阅：TVBOX 的 OkDns 会按 "hostname=ip" 覆盖解析，
         # 这样即使盒子系统 hosts 被 OTA/刷机清掉、或 App 重装，建议区仍然指向本机。
