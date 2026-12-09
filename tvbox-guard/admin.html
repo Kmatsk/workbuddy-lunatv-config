@@ -234,7 +234,11 @@ td .op.warn:hover{background:#3a2226;color:#ff8c8c}
  .top .pill{font-size:11px;padding:4px 9px}
  .card{padding:14px 13px;border-radius:12px}
  .card h2{font-size:13px;flex-wrap:wrap;gap:4px}
- .grid{grid-template-columns:repeat(auto-fit,minmax(122px,1fr));gap:9px}
+ .grid{grid-template-columns:repeat(auto-fit,minmax(96px,1fr));gap:9px}
+ .grid>*{min-width:0}
+ #shareNote{display:none}                 /* 手机上太占宽，信息已在切换器 title 里 */
+ .seg a{padding:5px 9px;font-size:12px}
+ .top .seg{order:-1}
  .stat{padding:11px 12px}
  .stat .n{font-size:19px}
  .field{flex-wrap:wrap;gap:7px;padding:11px 0}
@@ -252,6 +256,11 @@ td .op.warn:hover{background:#3a2226;color:#ff8c8c}
  .tvitem .ap{display:none}
  .toast{left:12px;right:12px;bottom:12px;text-align:center}
 }
+.seg{display:inline-flex;border:1px solid rgba(255,255,255,.16);border-radius:999px;overflow:hidden}
+.seg a{padding:6px 12px;font-size:13px;color:inherit;text-decoration:none;opacity:.72;white-space:nowrap}
+.seg a+a{border-left:1px solid rgba(255,255,255,.12)}
+.seg a.on{background:rgba(90,150,255,.28);opacity:1;font-weight:600}
+.seg a:hover{opacity:1}
 </style></head><body>
 <div class="app">
 <aside>
@@ -272,7 +281,7 @@ td .op.warn:hover{background:#3a2226;color:#ff8c8c}
     <button data-p="cache">缓存管理</button>
     <button data-p="logo">LOGO 设置</button>
   </nav>
-  <div class="sidefoot">端口 <b id="ftPort">—</b> · <span id="ftName">局域网管理</span><br><span id="version">v2.36</span></div>
+  <div class="sidefoot">端口 <b id="ftPort">—</b> · <span id="ftName">局域网管理</span><br><span id="version">v2.44</span></div>
 </aside>
 
 <main>
@@ -282,6 +291,13 @@ td .op.warn:hover{background:#3a2226;color:#ff8c8c}
       <div class="sub" id="pageSub">加载中…</div>
     </div>
     <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <span class="pill" id="shareNote" title="片源与屏蔽词两个实例共用（词表自动同步）；过滤开关、分类下发、TVBOX 下发模式各自独立" style="font-size:12px">
+        共用：片源 · 屏蔽词　|　独立：过滤开关 · 分类下发 · 下发模式
+      </span>
+      <span class="seg" id="instSwitch" title="一个页面管两个实例：儿童版=屏蔽过滤，家长版=全分类">
+        <a data-port="3032" href="?">🧒 儿童版</a>
+        <a data-port="3035" href="?">👨‍👩‍👧 家长版</a>
+      </span>
       <span class="pill inst" id="instPill" title="当前管理的是哪个端口 / 哪个实例"><span class="dot"></span><span id="instText">:— 连接中</span></span>
       <a class="pill link" id="sibLink" href="#" style="display:none">另一个实例</a>
       <span class="pill"><span class="dot"></span><span id="pillText">运行中</span></span>
@@ -503,7 +519,7 @@ td .op.warn:hover{background:#3a2226;color:#ff8c8c}
     <div class="card" id="lexCard">
       <h2>未成年保护词库 <small id="lexHint">订阅 GitHub 开源词库 · 改动即时保存 · 只读</small></h2>
       <div class="field">
-        <div><div class="t">参与三层过滤</div><div class="d">订阅「色情 / 色情类型 / 暴恐 / 涉枪涉爆」四类开源词库，编译成<b>只读词表</b>，和手工词库一起参与分类 / 标题 / 详情判定；只读词表不写进你的词库，也不会被「屏蔽词自动同步」搬来搬去</div></div>
+        <div><div class="t">参与三层过滤</div><div class="d">订阅 GitHub 开源词库 <b>全部 17 类</b>（色情 / 暴恐 / 涉枪 / 政治 / 民生 / 广告 / 网易 / 零时-Tencent / 非法网址等），编译成<b>只读词表</b>，和手工词库一起参与分类 / 标题 / 详情判定。拿不准的疑似 / 擦边 / 模糊一律拦截并记录，只有下面「人工放行词」里的才放行，绝不让 TVBOX 有疏漏。只读词表不写进你的词库，也不会被「屏蔽词自动同步」搬来搬去</div></div>
         <div class="ctl"><label class="switch"><input type="checkbox" id="lexOn" onchange="lexToggle('on')"><i></i></label></div>
       </div>
       <div class="field">
@@ -528,6 +544,16 @@ td .op.warn:hover{background:#3a2226;color:#ff8c8c}
       </div>
       <div class="muted" id="lexMeta" style="margin-top:10px;line-height:1.9">—</div>
       <div class="chips" id="lexSrc" style="margin-top:10px"></div>
+      <div style="margin-top:12px">
+        <div class="muted" style="margin-bottom:6px"><b>词库来源开关</b>：按需启用哪几类，取消勾选的来源不下载、不参与过滤；改动后台静默重新收录，电视端无感知。</div>
+        <div id="lexSrcToggles" class="chips" style="line-height:2.2"></div>
+      </div>
+      <div style="margin-top:12px">
+        <div class="muted" style="margin-bottom:6px"><b>人工放行词</b>：疑似 / 擦边 / 模糊内容默认拦截并记录，确认无害的词加到这里才放行。只放行精确词，别用太短的词。</div>
+        <div class="chips" id="lexAllow"></div>
+        <div class="addrow"><input type="text" id="newlexallow" placeholder="单个词，回车添加放行，如：写真"
+          onkeydown="if(event.key==='Enter')addLexAllow()"><button onclick="addLexAllow()">放行</button></div>
+      </div>
       <div style="margin-top:8px">
         <div class="muted" style="margin-bottom:6px">自定义排除：这些词不参与匹配。只用来排除<b>订阅词库</b>里的误伤词，手工词库的词请在上面两张卡片里删。</div>
         <div class="chips" id="lexEx"></div>
@@ -1376,7 +1402,15 @@ $('nav').addEventListener('click',e=>{
 })();
 
 /* ---------- 通用 ---------- */
-async function api(path,opt){const r=await fetch(path,opt);return r.json();}
+// 单管理页：?pp=3035 时所有请求经本机 /api/peer/3035 转发给另一个实例
+const QS=new URLSearchParams(location.search);
+const PP=(QS.get('pp')||'').trim();
+function roleName(port){port=String(port||'');return port==='3032'?'儿童版':(port==='3035'?'家长版':'');}
+async function api(path,opt){
+  const url=PP?('/api/peer/'+PP+path):path;
+  try{const r=await fetch(url,opt);return await r.json();}
+  catch(e){return {ok:false,error:'对端 '+PP+' 不可达'};}
+}
 
 /* ---------- 概览 ---------- */
 function fmtUp(s){s=Math.floor(s);const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);
@@ -1399,7 +1433,7 @@ async function loadStatus(){
   }
   $('s-img').textContent=(st.imgMB??0);
   ADULT=!!st.adultMode; applyAdultMode();
-  if($('version')) $('version').textContent=(INST&&INST.version)||st.version||'v2.36';
+  if($('version')) $('version').textContent=(INST&&INST.version)||st.version||'v2.44';
   $('pillText').textContent='运行中 · '+(st.sourcesEnabled??st.sources)+'/'+st.sources+' 源启用';
   const off=[];
   if(st.filterOn===false) off.push('屏蔽已关闭');
@@ -1940,11 +1974,36 @@ function renderLex(){
     const arr=LEX.sources||[];
     sb.innerHTML=arr.length?arr.map(s=>{
       const ok=!!s.ok;
-      const tail=ok?(s.count||0)+' 词':('读取失败'+(s.cached?' · 用缓存':''));
+      let tail=ok?(s.count||0)+' 词':('读取失败'+(s.cached?' · 用缓存':''));
+      if(s.scope==='site') tail+=' · 仅站点级';   // 泛化大字库：不参与剧名/分类匹配
       const col=ok?'#39d98a':'#ff6b6b';
       return '<div class="chip" style="margin:0" title="'+esc(s.error||(s.sha?('sha '+s.sha):''))+'">'
         +'<b>'+esc(s.name||s.id)+'</b><em style="font-style:normal;font-size:12px;color:'+col+'">'+esc(tail)+'</em></div>';
     }).join(''):'<span class="muted">还没有来源状态 · 首次检查后显示</span>';
+  }
+  const stg=$('lexSrcToggles');
+  if(stg){
+    const arr=LEX.sources||[];
+    const enabled=new Set(LEX.lexSources||[]);
+    stg.innerHTML=arr.length?arr.map(s=>{
+      const on=enabled.has(s.id);
+      return '<label class="chip" style="margin:0;cursor:pointer;opacity:'+(on?'1':'.6')+'">'
+        +'<input type="checkbox" data-src="'+esc(s.id)+'" '+(on?'checked':'')+' onchange="lexSourceToggle()" style="vertical-align:middle;margin-right:4px">'
+        +esc(s.name||s.id)+(s.scope==='site'?'<i style="font-style:normal;opacity:.6;font-size:11px"> 仅站点</i>':'')+'</label>';
+    }).join(''):'<span class="muted">来源列表加载中…</span>';
+  }
+  const aw=$('lexAllow');
+  if(aw){
+    const arr=LEX.allowWords||[];
+    aw.innerHTML=arr.length?arr.map((w,i)=>{
+      const d=document.createElement('div');
+      d.className='chip';
+      const b=document.createElement('b'); b.textContent=w;
+      const s=document.createElement('span'); s.textContent='×'; s.title='取消放行';
+      s.onclick=()=>delLexAllow(i);
+      d.appendChild(b); d.appendChild(s);
+      return d.outerHTML;
+    }).join(''):'<span class="muted">没有放行词 · 疑似/擦边内容一律拦截</span>';
   }
   const ex=$('lexEx');
   if(ex){
@@ -2020,6 +2079,31 @@ async function delLexEx(i){
   arr.splice(i,1);
   const j=await lexPost({action:'exclude',words:arr});
   if(j&&j.ok) toast('已恢复「'+w+'」参与匹配'); else toast('保存失败');
+}
+async function lexSourceToggle(){
+  const boxes=[...document.querySelectorAll('#lexSrcToggles input[data-src]')];
+  const ids=boxes.filter(b=>b.checked).map(b=>b.getAttribute('data-src'));
+  const j=await lexPost({action:'sources',ids:ids});
+  if(j&&j.ok) toast('已设 '+ids.length+' 类来源 · 后台静默重新收录中');
+  else toast('保存失败');
+}
+async function addLexAllow(){
+  const inp=$('newlexallow'); if(!inp) return;
+  const v=String(inp.value||'').trim();
+  if(!v) return;
+  const arr=(LEX.allowWords||[]).slice();
+  if(arr.some(x=>String(x).toLowerCase()===v.toLowerCase())){toast('「'+v+'」已放行');inp.value='';return;}
+  arr.push(v);
+  const j=await lexPost({action:'allow',words:arr});
+  inp.value='';
+  if(j&&j.ok) toast('已放行「'+v+'」'); else toast('保存失败');
+}
+async function delLexAllow(i){
+  const arr=(LEX.allowWords||[]).slice();
+  const w=arr[i]; if(w==null) return;
+  arr.splice(i,1);
+  const j=await lexPost({action:'allow',words:arr});
+  if(j&&j.ok) toast('已取消放行「'+w+'」'); else toast('保存失败');
 }
 async function lexUpdate(){
   if(LEX.running){toast('正在更新中，请稍候');return;}
@@ -3148,7 +3232,15 @@ function modeName(m){return m==='agg'?'只加载聚合源':(m==='agg_n'?'聚合�
 async function loadInstance(){
   const j=await api('/api/instance'); if(!j||!j.ok) return;
   INST=j;
-  if($('instText')) $('instText').textContent=':'+j.port+' · '+j.name;
+  if($('instText')) $('instText').textContent=':'+j.port+' · '+(roleName(j.port)||j.name);
+  const _cur=String(j.port), _p=(QS.get('p')||'');
+  document.querySelectorAll('#instSwitch a').forEach(a=>{
+    const port=a.getAttribute('data-port');
+    a.href='?p='+encodeURIComponent(_p)+'&pp='+port;
+    a.classList.toggle('on', (PP||_cur)===port);
+    a.style.display=(port===_cur&&!PP)?'none':'';
+  });
+  if($('instSwitch')) $('instSwitch').style.display='';
   if($('instPill')) $('instPill').title='当前管理端口 '+j.port+'（'+j.name+'）· 配置 '+j.config+' · 缓存 '+j.cache;
   if($('ftPort')) $('ftPort').textContent=j.port;
   if($('ftName')) $('ftName').textContent=j.name;
@@ -3157,7 +3249,8 @@ async function loadInstance(){
   const sib=(j.siblings||[])[0]||null;
   [['sibLink','切换到 '],['tvSib','打开 ']].forEach(([id,txt])=>{
     const el=$(id); if(!el) return;
-    if(sib){el.href=sib.url; el.textContent=txt+':'+sib.port; el.style.display='';}
+    if(sib){el.href='?p='+encodeURIComponent(QS.get('p')||'')+'&pp='+sib.port;
+            el.textContent=txt+':'+sib.port+' '+(roleName(sib.port)||''); el.style.display='';}
     else el.style.display='none';
   });
   if($('tvAdmin')) $('tvAdmin').textContent=j.admin;

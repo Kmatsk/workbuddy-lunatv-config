@@ -17,7 +17,7 @@ if [ ! -r "$GUARD_DIR/guard.py" ]; then
   exit 0
 fi
 
-for f in guard.py admin.html docker-compose.yml config.json config-open.json; do
+for f in guard.py admin.html suggest_https.py docker-compose.yml config.json config-open.json; do
   if [ -r "$GUARD_DIR/$f" ]; then
     cp -f "$GUARD_DIR/$f" "$DST/$f"
   elif [ "$f" = "config-open.json" ]; then

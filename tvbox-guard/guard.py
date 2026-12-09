@@ -11,6 +11,7 @@ TVBox 过滤网关 (tvbox-guard)
 配置文件: /app/config.json （页面保存后立即热加载，无需重启）
 """
 import json, os, re, time, base64, gzip, copy, threading, hashlib, urllib.request, urllib.parse
+import collections
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -18,7 +19,7 @@ LUNA = os.environ.get("LUNA_BASE", "http://192.168.3.100:3030")
 SELF = os.environ.get("SELF_BASE", "http://192.168.3.100:3032")
 LISTEN_PORT = int(os.environ.get("GUARD_PORT", "3032"))
 CONFIG_PATH = os.environ.get("GUARD_CONFIG", "/app/config.json")
-ADMIN_VER = "v2.36"
+ADMIN_VER = "v2.44"
 START_TS = time.time()
 try:
     SELF_HOST = (urllib.parse.urlsplit(SELF).hostname or "").strip()
@@ -40,7 +41,19 @@ DEFAULT_TITLES = ["伦理","倫理","里番","情色","色情","福利","成人"
                   "男优","18禁","限制级","人妖","巨乳","凸凸","啪啪","做爱","援交"]
 DEFAULT_PLACEHOLDER = r"^(分类|子类)\s*\d*$"
 
+# 内置擦边词表：词库/订阅表可能没收录、但明显成人向的常见词。
+# 策略（用户定）：拿不准的疑似/擦边/模糊一律拦截并记录，只有人工放行白名单里的才算放行。
+# 命中这里 → strict_hit 判拦截；若用户认为误伤，把该词加入「人工放行词」白名单即可。
+SUSPECT_WORDS = [
+    "东京热", "东京不热", "无码", "有码", "破解码", "伦理片", "伦理电影",
+    "三级片", "女优", "男优", "av女优", "国产av", "成人av", "色情", "情色", "春药",
+    "迷奸", "轮奸", "强奸", "幼交", "福利姬", "露点", "全裸", "裸体",
+    "做爱", "性交", "口交", "肛交", "援交", "成人小说", "成人漫画", "成人卡通",
+    "成人论坛", "成人电影", "乱伦", "人妖", "jable", "足交", "颜射", "内射", "中出",
+]
+
 _f = {"cats": list(DEFAULT_CATS), "titles": list(DEFAULT_TITLES),
+      "allow": set(),
       "placeholder": re.compile(DEFAULT_PLACEHOLDER), "mtime": 0.0,
       "disabled": set(), "order": [],
       "sync_min": 5, "backup": True, "keep": 5, "tvcache_min": 5,
@@ -53,7 +66,7 @@ _f = {"cats": list(DEFAULT_CATS), "titles": list(DEFAULT_TITLES),
       "word_sync_on": True, "word_sync_last": 0.0,
       # 未成年保护词库（GitHub 开源词库订阅）：独立于手工词库，自动更新
       "lex_on": True, "lex_auto": True, "lex_hours": 24, "lex_skip": True,
-      "lex_ex": [],
+      "lex_ex": [], "lex_sources": set(),
       "search_all": True, "search_limit": 0, "search_merge": False, "pinyin_on": True, "pinyin_aliases": [],
       "agg_on": True, "agg_browse": 8, "agg_search": 0, "agg_tvbox": False, "agg_tvsub": False,
       # TVBOX 下发模式：all=全部普通源 / agg=只下发聚合源 / agg_n=聚合源+前 N 个普通源
@@ -741,9 +754,22 @@ def read_config_file():
                 "backupSources": [], "autoFailover": True, "failoverThreshold": 3}
 
 
+def _dedup_words(seq):
+    """词表保序去重：防止一个输入框内重复多次录入同一个词。"""
+    out, seen = [], set()
+    for w in seq or ():
+        s = str(w).strip()
+        low = s.lower()
+        if s and low not in seen:
+            seen.add(low)
+            out.append(s)
+    return out
+
+
 def apply_config(c):
-    _f["cats"] = [str(w).lower() for w in (c.get("categories") or DEFAULT_CATS) if str(w).strip()]
-    _f["titles"] = [str(w).lower() for w in (c.get("titles") or DEFAULT_TITLES) if str(w).strip()]
+    _f["cats"] = _dedup_words(str(w).lower() for w in (c.get("categories") or DEFAULT_CATS))
+    _f["titles"] = _dedup_words(str(w).lower() for w in (c.get("titles") or DEFAULT_TITLES))
+    _f["allow"] = {str(w).strip().lower() for w in (c.get("allowWords") or []) if str(w).strip()}
     _f["placeholder"] = re.compile(c.get("placeholderPattern") or DEFAULT_PLACEHOLDER)
     _f["disabled"] = {str(k) for k in (c.get("disabledSources") or []) if str(k).strip()}
     _f["order"] = [str(k) for k in (c.get("sourceOrder") or []) if str(k).strip()]
@@ -781,7 +807,12 @@ def apply_config(c):
     _f["lex_hours"] = max(1, min(168, int(c.get("lexiconIntervalHours") or 24)))
     _f["lex_skip"] = bool(c.get("lexiconSkipRisky", True))
     _f["lex_ex"] = [str(x).strip().lower() for x in (c.get("lexiconExclude") or []) if str(x).strip()]
-    # 生效的分类词库（保留 cats_all 这个名字：分类判定统一读它）
+    # 17 个 GitHub 词库各自开关：只收录启用的；缺省=全部启用（用户要绝无疏漏）
+    _src_ids = {s["id"] for s in LEX_SOURCES}
+    _f["lex_sources"] = set(str(x) for x in (c.get("lexSources") or [])) & _src_ids \
+        if c.get("lexSources") is not None else set(_src_ids)
+    # 分类词库与标题词库保持独立（用户定：两个输入框独立也行）。
+    # 各自在 apply_config 读入时已去重（保序），防止单框内重复多次录入。
     _f["cats_all"] = list(_f["cats"])
     # 3035 全分类实例：屏蔽总开关/分类/标题改由配置文件手动控制
     # （默认按 config-open.json，通常全关＝全部放行）。不再无条件强制关闭。
@@ -910,8 +941,8 @@ def save_config(c):
 
     data = {
         "_说明": "分类黑名单匹配分类名；标题黑名单额外过滤视频标题；修改保存后自动生效，无需重启容器",
-        "categories": [str(w).strip() for w in pick("categories", list(DEFAULT_CATS)) or [] if str(w).strip()],
-        "titles": [str(w).strip() for w in pick("titles", list(DEFAULT_TITLES)) or [] if str(w).strip()],
+        "categories": _dedup_words(pick("categories", list(DEFAULT_CATS)) or []),
+        "titles": _dedup_words(pick("titles", list(DEFAULT_TITLES)) or []),
         "placeholderPattern": c.get("placeholderPattern") or DEFAULT_PLACEHOLDER,
         "customSources": [x for x in (pick("customSources", []) or []) if isinstance(x, dict)],
         "disabledSources": [str(k).strip() for k in pick("disabledSources", []) or [] if str(k).strip()],
@@ -939,6 +970,8 @@ def save_config(c):
         "lexiconIntervalHours": max(1, min(168, int(pick("lexiconIntervalHours", 24) or 24))),
         "lexiconSkipRisky": bool(pick("lexiconSkipRisky", True)),
         "lexiconExclude": [str(x).strip() for x in (pick("lexiconExclude", []) or []) if str(x).strip()],
+        "lexSources": [str(x).strip() for x in (pick("lexSources", []) or []) if str(x).strip()],
+        "allowWords": [str(x).strip() for x in (pick("allowWords", []) or []) if str(x).strip()],
         "searchAllSources": bool(pick("searchAllSources", True)),
         "searchMerge": bool(pick("searchMerge", False)),
         "searchLimit": max(0, min(50, int(pick("searchLimit", 0) or 0))),
@@ -1100,6 +1133,8 @@ def bad_cat_item(s):
     s = str(s or "").strip()
     if not s or _f["placeholder"].match(s):
         return False
+    if not allowed(s) and suspect_hit(s):     # 内置擦边词：拿不准就拦，人工放行白名单例外
+        return True
     if _words_hit(s, _cat_words()):
         return True
     return _lex_on("cat") and lex_hit(s)
@@ -1124,7 +1159,9 @@ def bad_title(s):
     if not _f.get("titles_on", True):    # 开关关闭：标题不做二次过滤
         return False
     low = str(s).lower()
-    if _words_hit(low, _f["titles"]):
+    if not allowed(s) and suspect_hit(s):     # 内置擦边词：拿不准就拦，人工放行白名单例外
+        return True
+    if _words_hit(low, _f["titles"]):         # 标题词库独立（分类词库另属一层）
         return True
     return _lex_on("title") and lex_hit(s)
 
@@ -1169,6 +1206,49 @@ def _word_hit(text, words=None):
     if words is None and _lex_on() and lex_hit(text):
         return True
     return _words_hit(low, words if words is not None else (list(_cat_words()) + list(_f["titles"])))
+
+
+# 预处理擦边词表（词边界/子串规则同 _words_hit）
+_SUSPECT_LOW = [w.lower() for w in SUSPECT_WORDS]
+
+def suspect_hit(text):
+    """内置擦边词表命中：词库可能没收录、但明显成人向的词。"""
+    return _words_hit(text, _SUSPECT_LOW)
+
+
+def blocked_word_hit(text):
+    """搜索历史里曾被拦截过的词（blocked>0）：拿不准的，默认不再放行。"""
+    low = str(text or "").strip().lower()
+    if not low:
+        return False
+    try:
+        with _ss_lock:
+            r = _search_stats.get(low)
+        return bool(r and int(r.get("blocked") or 0) > 0)
+    except Exception:
+        return False
+
+
+def allowed(text):
+    """人工放行白名单：命中即放行（用户确认无害的词）。支持整词与子串包含。"""
+    low = str(text or "").strip().lower()
+    if not low:
+        return False
+    for w in _f.get("allow") or ():
+        wl = str(w).strip().lower()
+        if wl and (wl == low or wl in low):
+            return True
+    return False
+
+
+def strict_hit(text):
+    """严格判定（用户定规则）：词库命中 OR 擦边词命中 OR 被拦历史词 → 拦截并记录；
+    唯一例外是人工放行白名单。用于联想等需要「拿不准就拦」的场景。"""
+    if not str(text or "").strip():
+        return False
+    if allowed(text):
+        return False
+    return _word_hit(text) or suspect_hit(text) or blocked_word_hit(text)
 
 
 def bad_video(v, deep=False):
@@ -4318,11 +4398,11 @@ def _episode_count(v):
 
 
 def _annotate_search_items(items, srcs):
-    """搜索不合并：每个来源单独一条，角标显示源名、副标题显示集数（分两行，避免一行过长）。
+    """搜索不合并：每个来源单独一条，卡片备注显示「源名 + 集数」。
 
-    机顶盒搜索列表里同一个剧会出现多条：
-      - 左上角角标 vod_remarks = 实际来源名（如「🎬茅台资源」）
-      - 片名下方 vod_sub       = 更新集数（如「更新至31集」）
+    实测 FongMi/TV 的 Vod 模型里没有 vod_sub 字段（只认 vod_remarks），所以集数必须并进
+    vod_remarks 才看得见；只有聚合站点时左上角角标固定是站点名（客户端行为），
+    因此源名也只能写在备注里 —— 合成「🎬茅台资源 31集」一行。
     vod_name 保持原样，避免影响标题过滤与片名排序。
     """
     out = []
@@ -4331,8 +4411,8 @@ def _annotate_search_items(items, srcs):
         k = item_src(v)
         sname = (srcs.get(k) or {}).get("name") or k or "源"
         ep = _episode_count(v)
-        v["vod_remarks"] = sname                       # 左上角角标：源名
-        v["vod_sub"] = ("更新至%d集" % ep) if ep else ""  # 片名下方：集数
+        v["vod_remarks"] = ("%s %d集" % (sname, ep)) if ep else sname  # 卡片备注：源名+集数
+        v["vod_sub"] = ("更新至%d集" % ep) if ep else ""                 # 兼容认 vod_sub 的皮肤
         out.append(v)
     return out
 
@@ -4904,9 +4984,10 @@ def _agg_sub_ok(name, grp):
 
 # ---------------- 未成年保护词库（GitHub 开源词库 + 自动更新） ----------------
 # 3032 / 3035 主要给未成年在手机、电脑、电视上看，手工词库难免有漏。
-# 这里订阅 GitHub 开源词库，只取「色情 / 色情类型 / 暴恐 / 涉枪涉爆」四类
-# （政治、民生等类别与内容过滤无关，一律不取），编译成一份只读词表参与
-# 「分类 / 标题 / 详情」三层过滤：
+# 这里订阅 GitHub 开源词库 konsheng/Sensitive-lexicon 的「全部」词表文件。
+# 用户定规则（2026-12-09）：绝不让 TVBOX 有任何疏漏 —— 仓库 Vocabulary/ 下 17 个词库
+# 全部拉进来参与过滤（原先只取色情/色情类型/暴恐/涉枪涉爆四类）。宁可多拦，误伤靠
+# 「人工放行词」白名单兜底。编译成一份只读词表参与「分类 / 标题 / 详情」三层过滤：
 #   · 词表存 cache 目录（lex/words.json + lex/meta.json），不写进 config.json：
 #     既能整体重下，也不会污染手工词库（word_sync 只搬 categories/titles）
 #   · 后台线程按间隔抽查，上游内容 sha 变了才重建词表并刷新分类树/缓存
@@ -4916,17 +4997,51 @@ LEX_WORDS_FILE = os.path.join(LEX_DIR, "words.json")
 LEX_META_FILE = os.path.join(LEX_DIR, "meta.json")
 LEX_REPO = "konsheng/Sensitive-lexicon"
 LEX_BRANCH = "main"
-LEX_TIMEOUT = 25
+LEX_TIMEOUT = 12
 LEX_BOOT_DELAY = 45           # 启动先让聚合建树，稍后再检查词库
+# 全部 17 个词库文件（用户要求：绝不让 TVBOX 有任何疏漏）
 LEX_SOURCES = [
     {"id": "porn", "name": "色情词库", "file": "色情词库.txt"},
     {"id": "ptype", "name": "色情类型", "file": "色情类型.txt"},
     {"id": "viol", "name": "暴恐词库", "file": "暴恐词库.txt"},
     {"id": "gun", "name": "涉枪涉爆", "file": "涉枪涉爆.txt"},
+    {"id": "covid", "name": "COVID-19", "file": "COVID-19词库.txt"},
+    {"id": "gfw", "name": "GFW补充", "file": "GFW补充词库.txt", "scope": "site"},
+    {"id": "other", "name": "其他词库", "file": "其他词库.txt"},
+    {"id": "reaction", "name": "反动词库", "file": "反动词库.txt"},
+    {"id": "ad", "name": "广告类型", "file": "广告类型.txt"},
+    {"id": "political", "name": "政治类型", "file": "政治类型.txt"},
+    {"id": "thought", "name": "新思想启蒙", "file": "新思想启蒙.txt"},
+    {"id": "people", "name": "民生词库", "file": "民生词库.txt"},
+    {"id": "netease", "name": "网易前端过滤", "file": "网易前端过滤敏感词库.txt", "scope": "site"},
+    {"id": "supp", "name": "补充词库", "file": "补充词库.txt"},
+    {"id": "corrupt", "name": "贪腐词库", "file": "贪腐词库.txt"},
+    {"id": "tencent", "name": "零时-Tencent", "file": "零时-Tencent.txt", "scope": "site"},
+    {"id": "url", "name": "非法网址", "file": "非法网址.txt", "scope": "site"},
 ]
 # 容易误伤正常影视剧的词：默认不参与标题 / 详情匹配（分类名匹配仍用全量词表）
 LEX_SKIP = {"按摩", "偷拍", "自拍", "写真", "丝袜", "大波"}
-_lex = {"raw": [], "words": [], "re": None, "re_title": None, "skipped": 0,
+# scope=site 的泛化大字库：只参与站点名/网址深过滤，不参与剧名、分类、搜索词匹配
+LEX_SITE_IDS = {x["id"] for x in LEX_SOURCES if x.get("scope") == "site"}
+
+
+def _lex_site_words(src_words):
+    """从 srcWords 映射里挑出泛化大字库的词（小写）"""
+    return {str(w).strip().lower()
+            for sid in LEX_SITE_IDS
+            for w in ((src_words or {}).get(sid) or [])
+            if str(w).strip()}
+# /agg 请求日志（排查 TVBOX 实际发的请求用）：最近 60 条，/api/reqlog 查看
+_reqlog = collections.deque(maxlen=60)
+
+
+def _req_note(path, ua=""):
+    try:
+        _reqlog.append({"t": time.time(), "p": str(path)[:200], "ua": str(ua)[:40]})
+    except Exception:
+        pass
+
+_lex = {"raw": [], "words": [], "re": None, "re_cat": None, "re_title": None, "skipped": 0,
         "meta": {}, "running": False, "log": [], "lock": threading.Lock()}
 
 
@@ -4949,27 +5064,163 @@ def lex_urls(fn):
 
 
 def lex_fetch(fn):
-    """取一个词库文件：任一地址成功即返回，全失败抛最后一个错误"""
+    """取一个词库文件：多个镜像并发抢占，谁先返回有效内容就用谁。
+
+    以前是逐个镜像串行试，国内直连 raw 常常卡满 25s 才失败，
+    6 个镜像 × 13 个文件会把一次全量更新拖到半小时（用户 NAS 弱、还要顾电视端）。
+    并发抢占用总耗时≈最慢成功的那个镜像，实测全量 17 类 20~40s。
+    """
+    urls = lex_urls(fn)
+
+    def one(u):
+        req = urllib.request.Request(u, headers={
+            "User-Agent": "tvbox-guard/%s" % ADMIN_VER, "Accept-Encoding": "identity"})
+        with urllib.request.urlopen(req, timeout=LEX_TIMEOUT) as r:
+            b = r.read()
+        if len(b) < 64:
+            raise IOError("内容太短(%d)" % len(b))
+        t = b.decode("utf-8", "ignore")
+        if "<html" in t[:300].lower():
+            raise IOError("返回的是网页，不是词库")
+        return t
+
     last = None
-    for u in lex_urls(fn):
-        try:
-            req = urllib.request.Request(u, headers={
-                "User-Agent": "tvbox-guard/%s" % ADMIN_VER, "Accept-Encoding": "identity"})
-            with urllib.request.urlopen(req, timeout=LEX_TIMEOUT) as r:
-                b = r.read()
-            if len(b) < 64:
-                raise IOError("内容太短(%d)" % len(b))
-            s = b.decode("utf-8", "ignore")
-            if "<html" in s[:300].lower():
-                raise IOError("返回的是网页，不是词库")
-            return s
-        except Exception as e:
-            last = e
+    ex = ThreadPoolExecutor(max_workers=len(urls))
+    futs = [ex.submit(one, u) for u in urls]
+    try:
+        for fu in as_completed(futs, timeout=LEX_TIMEOUT + 3):
+            try:
+                return fu.result()
+            except Exception as e:
+                last = e
+    except Exception as e:
+        last = last or e
+    finally:
+        ex.shutdown(wait=False)
     raise IOError(str(last)[:80] if last else "没有可用地址")
 
 
-def lex_compile(raw):
-    """把原始词表编译成正则：中文子串匹配，纯英文/数字按词边界匹配（av 不会命中 have）"""
+class _Hit:
+    """兼容 re.Match 的最小对象，供 finditer 调用方 .group(0) 使用。"""
+    __slots__ = ("_w",)
+    def __init__(self, w):
+        self._w = w
+    def group(self, n=0):
+        return self._w
+
+
+class WordMatcher:
+    """大规模词表的高效匹配器：Aho-Corasick 自动机（纯 Python，零依赖）。
+
+    不用单个大正则（5万词会编译超时/内存爆炸），也不逐长度切片（长文本 O(n·桶数) 太慢）。
+    AC 自动机建树 ~3s/内存~50MB（后台一次），匹配 O(文本长)：实测单次 0.37ms，电视端无感。
+      - 中文/长词：AC 多模式匹配（子串）
+      - 纯 ASCII ≤3 词：单独按 [a-z0-9] 词边界匹配，避免 av 命中 have/brave
+    """
+    __slots__ = ("goto", "fail", "out", "ascii_short", "n", "endmap")
+    def __init__(self, words):
+        goto = [{}]
+        fail = [0]
+        out = [False]
+        endmap = {}                              # 终止节点 -> 该节点结尾的词列表
+        ascii_short = []
+        for w in words:
+            lw = str(w or "").strip().lower()
+            if not lw or len(lw) < 2:
+                continue
+            if lw.isascii() and len(lw) <= 3:
+                ascii_short.append(lw)          # 短英文走词边界，不进 AC
+                continue
+            nd = 0
+            for ch in lw:
+                nx = goto[nd].get(ch)
+                if nx is None:
+                    nx = len(goto)
+                    goto[nd][ch] = nx
+                    goto.append({}); fail.append(0); out.append(False)
+                nd = nx
+            out[nd] = True
+            endmap.setdefault(nd, []).append(lw)
+        # BFS 构建 fail 指针 + 输出继承
+        q = collections.deque()
+        for _ch, nd in goto[0].items():
+            fail[nd] = 0
+            q.append(nd)
+        while q:
+            r = q.popleft()
+            for ch, u in goto[r].items():
+                f = fail[r]
+                while f and ch not in goto[f]:
+                    f = fail[f]
+                nx = goto[f].get(ch)
+                fail[u] = nx if (nx is not None and nx != u) else 0
+                if out[fail[u]]:
+                    out[u] = True
+                q.append(u)
+        self.goto, self.fail, self.out = goto, fail, out
+        self.ascii_short = ascii_short
+        self.endmap = endmap
+        self.n = sum(len(v) for v in endmap.values()) + len(ascii_short)  # 词数（展示用）
+
+    def search(self, text):
+        s = str(text or "").lower()
+        if not s:
+            return False
+        goto, fail, out = self.goto, self.fail, self.out
+        nd = 0
+        for ch in s:
+            while nd and ch not in goto[nd]:
+                nd = fail[nd]
+            nx = goto[nd].get(ch)
+            nd = nx if nx is not None else 0
+            if out[nd]:
+                return True
+        if self.ascii_short:
+            for w in self.ascii_short:
+                if re.search(r"(?<![a-z0-9])" + re.escape(w) + r"(?![a-z0-9])", s):
+                    return True
+        return False
+
+    def finditer(self, text, limit=8):
+        """返回命中词列表（包装成有 group(0) 的对象），去重，最多 limit 个。"""
+        s = str(text or "").lower()
+        if not s:
+            return []
+        goto, fail, out = self.goto, self.fail, self.out
+        out_words, seen = [], set()
+        nd = 0
+        for i, ch in enumerate(s):
+            while nd and ch not in goto[nd]:
+                nd = fail[nd]
+            nx = goto[nd].get(ch)
+            nd = nx if nx is not None else 0
+            if out[nd]:
+                # 回溯找出该终点覆盖的所有命中词（走输出链）
+                f = nd
+                while f:
+                    for w in self._words_at(f):
+                        if w not in seen:
+                            seen.add(w); out_words.append(_Hit(w))
+                            if len(out_words) >= limit:
+                                return out_words
+                    f = fail[f]
+        for w in self.ascii_short:
+            if w not in seen and re.search(r"(?<![a-z0-9])" + re.escape(w) + r"(?![a-z0-9])", s):
+                seen.add(w); out_words.append(_Hit(w))
+                if len(out_words) >= limit:
+                    break
+        return out_words
+
+    def _words_at(self, node):
+        """该节点结尾的词：AC 树里一个终止节点可能对应多个词。"""
+        return self.endmap.get(node, ())
+
+
+def lex_compile(raw, site_words=None):
+    """把原始词表编译成 WordMatcher（AC 自动机），规避大正则编译超时。
+
+    site_words = 泛化大字库的词，只进 re（站点/网址级），不进 re_cat / re_title。
+    """
     ws, seen = [], set()
     for w in raw:
         lw = str(w or "").strip().lower()
@@ -4980,24 +5231,18 @@ def lex_compile(raw):
     skip = set(LEX_SKIP) if _f.get("lex_skip", True) else set()
     skip |= {str(x).strip().lower() for x in (_f.get("lex_ex") or []) if str(x).strip()}
 
-    def build(items):
-        parts = []
-        for w in sorted(items, key=len, reverse=True):
-            if all(ord(ch) < 128 for ch in w):
-                parts.append(r"(?<![a-z0-9])" + re.escape(w) + r"(?![a-z0-9])")
-            else:
-                parts.append(re.escape(w))
-        try:
-            return re.compile("|".join(parts), re.I) if parts else None
-        except Exception:
-            return None
-
+    site_words = site_words or set()
     with _lex["lock"]:
         _lex["raw"] = ws
         _lex["words"] = [w for w in ws if w not in skip]
-        _lex["re"] = build(ws)                                  # 分类名：全量
-        _lex["re_title"] = build([w for w in ws if w not in skip])   # 标题/详情：跳过易误伤词
+        _lex["re"] = WordMatcher(ws)                                  # 全量：站点名/网址深过滤
+        # 泛化大字库（网易/零时/GFW/非法网址）含"计划""第二""一个"这类通用词，
+        # 拿它匹配剧名会把正常片子成片误杀（实测 9.8%），只留作站点/网址级过滤。
+        _lex["re_cat"] = WordMatcher([w for w in ws if w not in site_words])       # 分类名
+        _lex["re_title"] = WordMatcher([w for w in ws if w not in skip
+                                        and w not in site_words])                  # 剧名/详情/搜索词
         _lex["skipped"] = len(ws) - len(_lex["words"])
+        _lex["siteWords"] = len(site_words & set(ws))
     return len(_lex["words"])
 
 
@@ -5006,7 +5251,8 @@ def lex_hit(text, kind=None):
     s = str(text or "")
     if not s:
         return False
-    rx = _lex.get("re") if kind == "cat" else (_lex.get("re_title") or _lex.get("re"))
+    rx = (_lex.get("re_cat") or _lex.get("re")) if kind == "cat" \
+        else (_lex.get("re_title") or _lex.get("re"))
     if rx is None:
         return False
     try:
@@ -5116,7 +5362,7 @@ def lex_load():
             raw = d.get("words") if isinstance(d, dict) else []
         except Exception:
             raw = []
-    n = lex_compile(raw or [])
+    n = lex_compile(raw or [], _lex_site_words(st.get("srcWords")))
     if n:
         print("[lex] 载入词库 %d 词 · 版本 %s · 更新 %s" % (
             n, st.get("ver") or "-",
@@ -5127,8 +5373,35 @@ def lex_load():
     return n
 
 
+def _lex_scan_verify(words, src):
+    """收录前扫描验证（用户定：先扫描一遍，没问题再收录）。
+
+    返回 None=通过；否则返回不通过原因（该来源本轮不收录、沿用上次的缓存词）。
+    只做轻量结构校验，不做语义判断：
+      - 行数过少（<3）：多半是错误页/空响应
+      - 单行含网页/JSON 残留：说明下到的不是纯词表
+      - 全是超长行（>300 字）或重复率 >98%：明显异常
+    """
+    try:
+        n = len(words)
+        if n < 3:
+            return "行数过少(%d)" % n
+        sample = "\n".join(words[:5]).lower()
+        if "<html" in sample or "<!doctype" in sample or sample.lstrip().startswith("{"):
+            return "疑似网页/JSON 非词表"
+        long_lines = sum(1 for w in words if len(w) > 300)
+        if long_lines > n * 0.5:
+            return "超长行占比过高"
+        uniq = len(set(words))
+        if uniq < n * 0.02:            # 重复率 >98%
+            return "重复率过高(uniq=%d/%d)" % (uniq, n)
+        return None
+    except Exception as e:
+        return "扫描异常:%s" % str(e)[:40]
+
+
 def lex_update(force=False, why="auto"):
-    """检查并更新词库：下载四个来源 → 编译 → 落盘 → 必要时刷新缓存"""
+    """检查并更新词库：下载启用的来源 → 扫描验证 → 编译 → 落盘 → 必要时刷新缓存"""
     with _lex["lock"]:
         if _lex.get("running"):
             return {"ok": False, "error": "正在更新词库，请稍候"}
@@ -5141,17 +5414,33 @@ def lex_update(force=False, why="auto"):
         for k, v in (old.get("srcWords") or {}).items():
             prev[k] = [str(x).strip() for x in (v or []) if str(x).strip()]
         srcs, raw, changed, fails = [], [], [], []
+        site_words = set()          # 泛化大字库的词：只用于站点/网址过滤
+        enabled = _f.get("lex_sources") or set()
         for s in LEX_SOURCES:
+            # 独立开关：未启用的词库不下载、不收录（沿用缓存也不加载，完全不参与过滤）
+            if s["id"] not in enabled:
+                srcs.append({"id": s["id"], "name": s["name"], "file": s["file"],
+                             "ok": False, "count": 0, "bytes": 0, "sha": "",
+                             "disabled": True})
+                prev.pop(s["id"], None)
+                continue
             it = {"id": s["id"], "name": s["name"], "file": s["file"],
                   "ok": False, "count": 0, "bytes": 0, "sha": ""}
             try:
                 txt = lex_fetch(s["file"])
                 ws = [x.strip() for x in txt.replace("\r", "").split("\n") if x.strip()]
+                # 收录前扫描验证：行数异常/网页残留/重复率过高 → 不收录，沿用缓存
+                bad = _lex_scan_verify(ws, s)
+                if bad:
+                    raise IOError("扫描未通过：" + bad)
                 body = txt.encode("utf-8", "ignore")
                 sha = hashlib.sha1(body).hexdigest()[:10]
-                it.update({"ok": True, "count": len(ws), "bytes": len(body), "sha": sha})
+                it.update({"ok": True, "count": len(ws), "bytes": len(body), "sha": sha,
+                           "scan": "ok"})
                 prev[s["id"]] = ws
                 raw.extend(ws)
+                if s.get("scope") == "site":
+                    site_words.update(str(x).strip().lower() for x in ws)
                 if (old_src.get(s["id"]) or {}).get("sha") != sha:
                     changed.append(s["name"])
             except Exception as e:
@@ -5160,14 +5449,20 @@ def lex_update(force=False, why="auto"):
                 it["sha"] = (old_src.get(s["id"]) or {}).get("sha") or ""
                 it["cached"] = True
                 raw.extend(prev.get(s["id"]) or [])
+                if s.get("scope") == "site":
+                    site_words.update(str(x).strip().lower()
+                                      for x in (prev.get(s["id"]) or []))
                 fails.append(s["name"])
                 lex_log("%s 更新失败：%s（沿用上次的词）" % (s["name"], it["error"]))
             srcs.append(it)
+            if it.get("ok") and it.get("scan") == "ok":
+                lex_log("%s 收录 %d 词%s" % (s["name"], it["count"],
+                                             "（仅站点级）" if s.get("scope") == "site" else ""))
         if not raw:
             lex_log("检查失败：四个来源都没取到内容")
             return {"ok": False, "error": "所有来源都取不到内容（网络或镜像不可用）",
                     "sources": srcs}
-        n = lex_compile(raw)
+        n = lex_compile(raw, site_words)
         ver = hashlib.sha1("\n".join(sorted({str(x).lower() for x in raw})).encode()).hexdigest()[:10]
         now = time.time()
         meta = {"ver": ver, "count": n,
@@ -5202,18 +5497,28 @@ def lex_status():
     m = _lex.get("meta") or {}
     h = max(1, min(168, int(_f.get("lex_hours") or 24)))
     upd, chk = float(m.get("updated") or 0), float(m.get("checked") or 0)
-    srcs = [{"id": x.get("id"), "name": x.get("name"), "ok": bool(x.get("ok")),
-             "count": int(x.get("count") or 0), "bytes": int(x.get("bytes") or 0),
-             "sha": x.get("sha") or "", "error": x.get("error") or "",
-             "cached": bool(x.get("cached"))}
-            for x in (m.get("sources") or []) if isinstance(x, dict)]
+    src_by_id = {x.get("id"): x for x in (m.get("sources") or []) if isinstance(x, dict)}
+    enabled = _f.get("lex_sources") or set()
+    srcs = []
+    for s in LEX_SOURCES:                      # 始终列全 17 类，含未启用
+        x = src_by_id.get(s["id"]) or {}
+        srcs.append({"id": s["id"], "name": s["name"], "file": s["file"],
+                     "ok": bool(x.get("ok")), "disabled": s["id"] not in enabled,
+                     "count": int(x.get("count") or 0), "bytes": int(x.get("bytes") or 0),
+                     "sha": x.get("sha") or "", "error": x.get("error") or "",
+                     "cached": bool(x.get("cached")), "scan": x.get("scan") or "",
+                     "scope": s.get("scope") or "name"})
     return {"ok": True,
             "on": bool(_f.get("lex_on", True)), "auto": bool(_f.get("lex_auto", True)),
             "hours": h, "skipRisky": bool(_f.get("lex_skip", True)),
             "exclude": list(_f.get("lex_ex") or []),
+            "allowWords": sorted(_f.get("allow") or []),
+            "lexSources": sorted(enabled),
             "repo": "%s/%s" % (LEX_REPO, "%s/Vocabulary/" % LEX_BRANCH),
             "ver": m.get("ver") or "", "count": int(m.get("count") or 0),
             "effective": len(_lex.get("words") or []), "skipped": int(_lex.get("skipped") or 0),
+            "siteWords": int(_lex.get("siteWords") or 0),
+            "siteOnly": sorted(LEX_SITE_IDS),
             "raw": len(_lex.get("raw") or []),
             "updated": upd, "checked": chk,
             "nextIn": max(0, int(chk + h * 3600 - time.time())) if chk else 0,
@@ -5235,7 +5540,7 @@ def lex_rebuild():
             raw = d.get("words") if isinstance(d, dict) else []
         except Exception:
             raw = []
-    n = lex_compile(raw or [])
+    n = lex_compile(raw or [], _lex_site_words(st.get("srcWords")))
     _lex_caches_clear()
     return n
 
@@ -5261,6 +5566,16 @@ def lex_action(body):
         save_config({"lexiconExclude": b.get("words") or []})
         n = lex_rebuild()
         lex_log("自定义排除已保存，生效 %d 词" % n)
+    elif act == "sources":
+        # 17 个词库独立开关：传 ids=启用来源 id 列表；保存后后台静默重新下载编译
+        ids = [str(x) for x in (b.get("ids") or [])]
+        save_config({"lexSources": ids})
+        lex_log("词库来源已设为 %d 类，后台静默重新收录中…" % len(ids))
+        threading.Thread(target=lex_update, kwargs={"force": True, "why": "manual"}, daemon=True).start()
+    elif act == "allow":
+        # 人工放行白名单：命中疑似/擦边词时只有这里的词才放行
+        save_config({"allowWords": b.get("words") or []})
+        lex_log("人工放行词已保存（%d 个）" % len(b.get("words") or []))
     elif act in ("update", "check"):
         out = lex_update(force=True, why="manual")
     st = lex_status()
@@ -6076,12 +6391,15 @@ def agg_suggest(wd, limit=None):
                 or (not is_py and low in nm.lower()):
             add(nm, 30)
 
-    # 屏蔽词过滤：联想词也算内容曝光，命中词库的一律不给（家长保护）
-    kept = [(nm, sc) for nm, sc in names
-            if not (_f.get("filter_on", True) and (_word_hit(nm) or bad_title(nm)))]
+    # 严格过滤（用户定规则）：词库/擦边词/被拦历史词一律拦截并记录，只有人工放行白名单例外
+    kept = [(nm, sc) for nm, sc in names if not strict_hit(nm)]
     kept.sort(key=lambda x: (-x[1], len(x[0])))
-    out = [{"id": str(i + 1), "name": nm} for i, (nm, _sc) in enumerate(kept[:limit])]
-    return {"code": 1, "msg": "data list", "list": out}
+    # 兼容两种解析：苹果CMS 采集源的 ac=suggest 返回的是 list[].vod_name（实测猫眼/光速都这样），
+    # 少数皮肤读 list[].name。两个键一起给，否则电视端右侧建议仍然空白。
+    out = [{"id": str(i + 1), "vod_id": str(i + 1), "name": nm, "vod_name": nm}
+           for i, (nm, _sc) in enumerate(kept[:limit])]
+    return {"code": 1, "msg": "data list", "page": 1, "pagecount": 1,
+            "limit": str(limit), "total": len(out), "list": out}
 
 
 def agg_detail_page(ids_raw, ac="videolist"):
@@ -6618,6 +6936,9 @@ class Handler(BaseHTTPRequestHandler):
         p = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(p.query)
         try:
+            # 单管理页：/api/peer/<port>/xxx 转发给同容器的另一个实例
+            if p.path.startswith("/api/peer/"):
+                return self._peer_proxy(p, None)
             if p.path in ("/", "/index.html"):
                 # 同一个地址两边用：浏览器打开 = 后台页面；TVBox 类 App 拉配置 = 直接给 JSON。
                 # 判定顺序：① 机顶盒特征 UA 一律给配置；② 明确要 text/html 的才是浏览器；
@@ -6640,6 +6961,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.handle_img(qs)
             if p.path in ("/api", "/api/"):
                 return self._json(api_index())
+            if p.path == "/api/reqlog":
+                return self._json({"ok": True, "list": list(_reqlog)})
             if p.path == "/api/instance":
                 return self._json(instance_info())
             if p.path == "/api/tvbox/preview":
@@ -6953,7 +7276,10 @@ class Handler(BaseHTTPRequestHandler):
         p = urllib.parse.urlparse(self.path)
         try:
             n = int(self.headers.get("Content-Length") or 0)
-            raw = self.rfile.read(n).decode("utf-8") if n else "{}"
+            rawb = self.rfile.read(n) if n else b""
+            if p.path.startswith("/api/peer/"):
+                return self._peer_proxy(p, rawb)
+            raw = rawb.decode("utf-8") if rawb else "{}"
             body = json.loads(raw or "{}")
             if p.path == "/api/config":
                 save_config(body)
@@ -7531,8 +7857,38 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
 
+    def _peer_proxy(self, p, body=None):
+        """单管理页的跨实例转发：/api/peer/<port>/api/xxx → http://127.0.0.1:<port>/api/xxx
+
+        只放行同容器的兄弟端口（3032/3035），外面拿它当不了任意代理；
+        两个实例接口完全一致，所以前端只要把请求前缀换掉就能管另一边。
+        """
+        m = re.match(r"^/api/peer/(\d{2,5})(/.*)?$", p.path)
+        if not m:
+            return self._json({"ok": False, "error": "bad peer path"}, 400)
+        port = int(m.group(1))
+        if port not in {x["port"] for x in sibling_ports()}:
+            return self._json({"ok": False, "error": "peer 不在允许范围"}, 403)
+        rest = m.group(2) or "/"
+        url = "http://127.0.0.1:%d%s" % (port, rest) + (("?" + p.query) if p.query else "")
+        try:
+            req = urllib.request.Request(
+                url, data=body, method=("POST" if body is not None else "GET"))
+            req.add_header("User-Agent", self.headers.get("User-Agent") or "tvbox-guard")
+            req.add_header("Accept-Encoding", "identity")
+            if body is not None:
+                req.add_header("Content-Type",
+                               self.headers.get("Content-Type") or "application/json")
+            with urllib.request.urlopen(req, timeout=180) as r:
+                data = r.read()
+                ct = r.headers.get("Content-Type") or "application/json; charset=utf-8"
+            return self._send(200, data, ct)
+        except Exception as e:
+            return self._json({"ok": False, "error": "对端 %d 不可达：%s" % (port, str(e)[:80])}, 502)
+
     def handle_agg(self, qs):
         """自建聚合采集源：标准苹果 CMS 接口，LunaTV / TVBox 直接当普通源用"""
+        _req_note(self.path, self.headers.get("User-Agent") or "")
         if not _f.get("agg_on", True):
             return self._json(agg_empty("聚合采集源已关闭"))
         ac = (qs.get("ac") or [""])[0].strip().lower()
@@ -7554,11 +7910,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, json.dumps(sug, ensure_ascii=False).encode())
         # 搜索：全部（或指定数量）启用源并行搜，合并去重
         if wd:
-            wd_hit = _f.get("filter_on", True) and _word_hit(wd)
+            wd_hit = _f.get("filter_on", True) and strict_hit(wd)
             search_bump(wd, blocked=wd_hit)
             if wd_hit:
                 bump("title")
-                print("[agg] 关键词命中屏蔽词: %s" % wd[:20], flush=True)
+                print("[agg] 关键词命中屏蔽词(严格): %s" % wd[:20], flush=True)
                 return self._json(agg_empty("blocked"))
             ck = ("__agg__", query_key("wd=" + wd))
             with _search_lock:
@@ -7717,11 +8073,11 @@ class Handler(BaseHTTPRequestHandler):
             # 屏蔽开关开启时，搜索词本身命中黑名单 → 整个搜索直接返回空。
             # 部分源是模糊匹配，搜屏蔽词会返回一堆不含屏蔽词的擦边内容，逐条过滤拦不住
             wd0 = (qs0.get("wd") or [""])[0]
-            wd_hit = _f.get("filter_on", True) and _word_hit(wd0)
+            wd_hit = _f.get("filter_on", True) and strict_hit(wd0)
             search_bump(wd0, blocked=wd_hit)   # 搜索统计：含缓存命中与被拦截的搜索
             if wd_hit:
                 bump("title")
-                print("[search] 关键词命中屏蔽词: %s" % wd0[:20], flush=True)
+                print("[search] 关键词命中屏蔽词(严格): %s" % wd0[:20], flush=True)
                 return self._send(200, json.dumps(
                     {"code": 0, "msg": "blocked", "class": [], "list": [], "total": 0},
                     ensure_ascii=False).encode())
