@@ -19,7 +19,7 @@ LUNA = os.environ.get("LUNA_BASE", "http://192.168.3.100:3030")
 SELF = os.environ.get("SELF_BASE", "http://192.168.3.100:3032")
 LISTEN_PORT = int(os.environ.get("GUARD_PORT", "3032"))
 CONFIG_PATH = os.environ.get("GUARD_CONFIG", "/app/config.json")
-ADMIN_VER = "v2.44"
+ADMIN_VER = "v2.45"
 START_TS = time.time()
 try:
     SELF_HOST = (urllib.parse.urlsplit(SELF).hostname or "").strip()
@@ -7783,6 +7783,18 @@ class Handler(BaseHTTPRequestHandler):
                             "filters": agg_filters()})
                 cfg["sites"] = [agg] + cfg["sites"]
         cfg["wallpaper"] = SELF + "/logo.png?t=" + str(logo_updated() or int(time.time()))
+        # 搜索建议桥（NAS 443）的域名解析写进订阅：TVBOX 的 OkDns 会按 "hostname=ip" 覆盖解析，
+        # 这样即使盒子系统 hosts 被 OTA/刷机清掉、或 App 重装，建议区仍然指向本机。
+        try:
+            _ip = (self.headers.get("Host") or urllib.parse.urlparse(SELF).netloc or "").split(":")[0]
+            if re.match(r"^\d{1,3}(\.\d{1,3}){3}$", _ip or ""):
+                _hs = [x for x in (cfg.get("hosts") or []) if isinstance(x, str)]
+                for _d in ("suggest.video.iqiyi.com", "api.web.360kan.com"):
+                    if not any(x.split("=")[0].strip() == _d for x in _hs):
+                        _hs.append(_d + "=" + _ip)
+                cfg["hosts"] = _hs
+        except Exception:
+            pass
         for s in sites:
             cats0 = s.get("categories") or []
             # 屏蔽总开关或分类屏蔽关闭时，分类原样下发（连空分类裁剪也跳过）

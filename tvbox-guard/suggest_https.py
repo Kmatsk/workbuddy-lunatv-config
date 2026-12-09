@@ -91,6 +91,8 @@ class Handler(BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(u.query)
         host = (self.headers.get("Host") or "").split(":")[0].lower()
+        # 每次请求留一行（排查"建议区没变"是没请求到、还是请求了没数据）
+        print("[suggest] %s %s" % (host or "-", self.path[:120]), flush=True)
         try:
             if "360kan" in host:
                 body = {"data": hot_items()}
