@@ -18,7 +18,7 @@ LUNA = os.environ.get("LUNA_BASE", "http://192.168.3.100:3030")
 SELF = os.environ.get("SELF_BASE", "http://192.168.3.100:3032")
 LISTEN_PORT = int(os.environ.get("GUARD_PORT", "3032"))
 CONFIG_PATH = os.environ.get("GUARD_CONFIG", "/app/config.json")
-ADMIN_VER = "v2.34"
+ADMIN_VER = "v2.36"
 START_TS = time.time()
 try:
     SELF_HOST = (urllib.parse.urlsplit(SELF).hostname or "").strip()
@@ -4318,10 +4318,11 @@ def _episode_count(v):
 
 
 def _annotate_search_items(items, srcs):
-    """搜索不合并：每个来源单独一条，在不改片名的前提下把「来源名 + 集数」标进 vod_remarks。
+    """搜索不合并：每个来源单独一条，角标显示源名、副标题显示集数（分两行，避免一行过长）。
 
-    机顶盒搜索列表里同一个剧会出现多条，每条显示「🎬某源 · 更新至31集」，
-    用户能直接看到哪个源最全、点进去就是那个源的全部线路，不再被合并/线路截断挤掉。
+    机顶盒搜索列表里同一个剧会出现多条：
+      - 左上角角标 vod_remarks = 实际来源名（如「🎬茅台资源」）
+      - 片名下方 vod_sub       = 更新集数（如「更新至31集」）
     vod_name 保持原样，避免影响标题过滤与片名排序。
     """
     out = []
@@ -4330,11 +4331,8 @@ def _annotate_search_items(items, srcs):
         k = item_src(v)
         sname = (srcs.get(k) or {}).get("name") or k or "源"
         ep = _episode_count(v)
-        ep_txt = ("更新至%d集" % ep) if ep else ""
-        old = str(v.get("vod_remarks") or "").strip()
-        if ep_txt and ep_txt not in old:
-            old = (old + " · " if old else "") + ep_txt
-        v["vod_remarks"] = ("%s · %s" % (sname, old)) if old else sname
+        v["vod_remarks"] = sname                       # 左上角角标：源名
+        v["vod_sub"] = ("更新至%d集" % ep) if ep else ""  # 片名下方：集数
         out.append(v)
     return out
 
@@ -6002,6 +6000,90 @@ def agg_search_page(query):
     return out
 
 
+# 搜索页联想（TVBox quickSearch / 苹果CMS ac=site_suggest）：
+# 早期每个采集源都是苹果CMS接口、原生支持联想，切到自建聚合源后 api 指向 /agg，
+# 而 /agg 过去把所有 ac 都当搜索返回影片列表(vod_name)，App 读不到联想词(name) → 右侧建议空白。
+# 这里补一个轻量联想接口：词库=聚合池真实片名 + 搜索历史 + 内置种子，按关键词包含匹配，
+# 全程本地内存、不打源、毫秒级；命中屏蔽词的剧名不给，避免未成年人保护被联想绕过。
+_SUGGEST_MAX = 10
+
+def agg_suggest(wd, limit=None):
+    """搜索页右侧「相关剧名」联想：返回 list[].name，供 TVBox quickSearch 直接点选搜索。
+
+    两种输入都支持：
+      - 拼音/首字母（DX→多喜一家人、XYX→小羊肖恩3怪兽来袭）：复用 pinyin_index 的两层索引；
+      - 中文片段：片名/历史词子串匹配。
+    词库=聚合池真实片名 + 搜索历史 + 内置种子；全程本地内存、不打源、毫秒级。
+    """
+    wd = str(wd or "").strip()
+    if not wd:
+        return {"code": 1, "list": []}
+    limit = max(1, min(20, int(limit or _SUGGEST_MAX)))
+    low = wd.lower()
+    names = []
+    seen = set()
+
+    def add(nm, score):
+        nm = str(nm or "").strip()
+        if not nm or nm in seen:
+            return
+        seen.add(nm)
+        names.append((nm, score))
+
+    is_py = bool(re.fullmatch(r"[A-Za-z][A-Za-z0-9]{0,23}", wd))
+    if is_py and _f.get("pinyin_on", True):
+        # 拼音/首字母联想：精确 > 前缀；pool 优先于回退词库
+        q = re.sub(r"[^a-z0-9]", "", low)
+        pool_idx, fb_idx = pinyin_index()
+        for idx, base in ((pool_idx, 100), (fb_idx, 60)):
+            exact, prefix = [], []
+            for k, ws in idx.items():
+                if k == q:
+                    exact.extend(ws)
+                elif k.startswith(q):
+                    prefix.extend(ws)
+            for nm in exact:
+                add(nm, base + 20)
+            for nm in prefix:
+                add(nm, base)
+    else:
+        # 中文片段联想
+        try:
+            with _agg["lock"]:
+                pools = list(_agg["pool"].values())
+            for _ts, out in pools:
+                if not isinstance(out, dict):
+                    continue
+                for v in (out.get("list") or []):
+                    nm = str((v or {}).get("vod_name") or "").strip()
+                    if nm and low in nm.lower():
+                        add(nm, 100)
+        except Exception:
+            pass
+        try:
+            for w, st in _search_stats.items():
+                nm = str(w or "").strip()
+                if nm and low in nm.lower():
+                    add(nm, 50 + min(20, int((st or {}).get("n") or 0)))
+        except Exception:
+            pass
+
+    # 内置种子兜底（拼音命中用 _word_pinyin，中文命中用子串）
+    for nm in _PY_SEED:
+        ini, full = _word_pinyin(nm)
+        if (is_py and (low == ini.lower() or ini.lower().startswith(low)
+                       or low == full.lower() or full.lower().startswith(low))) \
+                or (not is_py and low in nm.lower()):
+            add(nm, 30)
+
+    # 屏蔽词过滤：联想词也算内容曝光，命中词库的一律不给（家长保护）
+    kept = [(nm, sc) for nm, sc in names
+            if not (_f.get("filter_on", True) and (_word_hit(nm) or bad_title(nm)))]
+    kept.sort(key=lambda x: (-x[1], len(x[0])))
+    out = [{"id": str(i + 1), "name": nm} for i, (nm, _sc) in enumerate(kept[:limit])]
+    return {"code": 1, "msg": "data list", "list": out}
+
+
 def agg_detail_page(ids_raw, ac="videolist"):
     try:
         out = merge_detail("ac=%s&ids=%s" % (ac, ids_raw), ids_raw, timeout=8)
@@ -7465,6 +7547,11 @@ class Handler(BaseHTTPRequestHandler):
                     or _agg_id_unpack_multi(ids.split(",")[0])):
             out = agg_detail_page(ids, ac or "videolist")
             return self._send(200, json.dumps(out, ensure_ascii=False).encode())
+        # 搜索页联想（TVBox quickSearch）：ac=site_suggest/suggest 时返回「相关剧名」name 列表。
+        # 必须放在下面 wd 搜索分支之前，否则会被当成普通搜索返回影片列表，App 读不到 name。
+        if wd and ac in ("site_suggest", "suggest"):
+            sug = agg_suggest(wd)
+            return self._send(200, json.dumps(sug, ensure_ascii=False).encode())
         # 搜索：全部（或指定数量）启用源并行搜，合并去重
         if wd:
             wd_hit = _f.get("filter_on", True) and _word_hit(wd)
