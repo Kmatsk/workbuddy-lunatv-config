@@ -18,7 +18,7 @@ LUNA = os.environ.get("LUNA_BASE", "http://192.168.3.100:3030")
 SELF = os.environ.get("SELF_BASE", "http://192.168.3.100:3032")
 LISTEN_PORT = int(os.environ.get("GUARD_PORT", "3032"))
 CONFIG_PATH = os.environ.get("GUARD_CONFIG", "/app/config.json")
-ADMIN_VER = "v2.33"
+ADMIN_VER = "v2.34"
 START_TS = time.time()
 try:
     SELF_HOST = (urllib.parse.urlsplit(SELF).hostname or "").strip()
@@ -54,7 +54,7 @@ _f = {"cats": list(DEFAULT_CATS), "titles": list(DEFAULT_TITLES),
       # 未成年保护词库（GitHub 开源词库订阅）：独立于手工词库，自动更新
       "lex_on": True, "lex_auto": True, "lex_hours": 24, "lex_skip": True,
       "lex_ex": [],
-      "search_all": True, "search_limit": 0, "pinyin_on": True, "pinyin_aliases": [],
+      "search_all": True, "search_limit": 0, "search_merge": False, "pinyin_on": True, "pinyin_aliases": [],
       "agg_on": True, "agg_browse": 8, "agg_search": 0, "agg_tvbox": False, "agg_tvsub": False,
       # TVBOX 下发模式：all=全部普通源 / agg=只下发聚合源 / agg_n=聚合源+前 N 个普通源
       "tvbox_mode": "all", "tvbox_extra": 5,
@@ -788,6 +788,9 @@ def apply_config(c):
     # 注意：聚合树保留全部细分类的逻辑由 OPEN_MODE 独立控制，与此处开关无关。
     _f["search_all"] = bool(c.get("searchAllSources", True))
     _f["search_limit"] = max(0, min(50, int(c.get("searchLimit") or 0)))
+    # 搜索结果合并：False=每个来源单独一条（能看到更新集数最全的源），True=同剧合并成一条多线路
+    # 用户实际反馈聚合后只显示某一个源的集数（29/30），更新31集的源被合并逻辑挤掉，故默认不合并
+    _f["search_merge"] = bool(c.get("searchMerge", False))
     # 拼音搜索：总开关 + 用户自定义别名（{alias,word,note}）
     _f["pinyin_on"] = bool(c.get("pinyinSearchOn", True))
     _aliases = []
@@ -937,6 +940,7 @@ def save_config(c):
         "lexiconSkipRisky": bool(pick("lexiconSkipRisky", True)),
         "lexiconExclude": [str(x).strip() for x in (pick("lexiconExclude", []) or []) if str(x).strip()],
         "searchAllSources": bool(pick("searchAllSources", True)),
+        "searchMerge": bool(pick("searchMerge", False)),
         "searchLimit": max(0, min(50, int(pick("searchLimit", 0) or 0))),
         "pinyinSearchOn": bool(pick("pinyinSearchOn", True)),
         "pinyinAliases": [x for x in (pick("pinyinAliases", []) or []) if isinstance(x, dict)],
@@ -4298,6 +4302,43 @@ def expand_pinyin_query(query):
         print("[pinyin] %s -> %s" % (wd, best), flush=True)
     return newq, best
 
+
+def _episode_count(v):
+    """从 play_url 估算集数（取最长一条线路的 # 段数），用于搜索结果标注。"""
+    try:
+        blocks = str((v or {}).get("vod_play_url") or "").split("$$$")
+        best = 0
+        for b in blocks:
+            n = len([seg for seg in b.split("#") if seg.strip()])
+            if n > best:
+                best = n
+        return best
+    except Exception:
+        return 0
+
+
+def _annotate_search_items(items, srcs):
+    """搜索不合并：每个来源单独一条，在不改片名的前提下把「来源名 + 集数」标进 vod_remarks。
+
+    机顶盒搜索列表里同一个剧会出现多条，每条显示「🎬某源 · 更新至31集」，
+    用户能直接看到哪个源最全、点进去就是那个源的全部线路，不再被合并/线路截断挤掉。
+    vod_name 保持原样，避免影响标题过滤与片名排序。
+    """
+    out = []
+    for v in items:
+        v = dict(v)
+        k = item_src(v)
+        sname = (srcs.get(k) or {}).get("name") or k or "源"
+        ep = _episode_count(v)
+        ep_txt = ("更新至%d集" % ep) if ep else ""
+        old = str(v.get("vod_remarks") or "").strip()
+        if ep_txt and ep_txt not in old:
+            old = (old + " · " if old else "") + ep_txt
+        v["vod_remarks"] = ("%s · %s" % (sname, old)) if old else sname
+        out.append(v)
+    return out
+
+
 def merge_search(base_key, query, targets=None, limit=None, min_targets=2, cap=80,
                  timeout=10, workers=None, deadline=None):
     """主源 + 其它源并行搜索，合并成一个列表（id 带来源前缀，详情可回溯）
@@ -4414,9 +4455,15 @@ def merge_search(base_key, query, targets=None, limit=None, min_targets=2, cap=8
                 return 2
             return 3
         items.sort(key=_rank)      # 稳定排序：同档内保留原来的源优先级顺序
-    # 同剧多源合并成一条：vod_play_from/url 用 $$$ 拼接全部线路，静态按直链优先排序。
+    # 搜索结果合并开关：
+    #   True  = 同剧多源合并成一条（vod_play_from/url 用 $$$ 拼接全线路），静态按直链优先排序；
+    #   False = 每个来源单独一条（默认）。用户实测聚合后只显示某一个源的集数（29/30），
+    #           更新到 31 集的源被合并/线路截断挤掉；单独成条才能看到最全的那个源。
     # 搜索阶段不逐条测速（会拖慢 30+ 源并发），真正的测速排序在详情接口做。
-    items = _merge_items(items, do_probe=False)
+    if _f.get("search_merge", False):
+        items = _merge_items(items, do_probe=False)
+    else:
+        items = _annotate_search_items(items, srcs)
     out = {"code": 1, "msg": "data list", "page": 1, "pagecount": 1,
            "limit": len(items), "total": len(items), "list": items,
            "dedupe": dict(_LAST_DEDUPE)}
@@ -5915,10 +5962,27 @@ def agg_list_page(tid=None, pg=1, flt=None):
             "dedupe": dict(_LAST_DEDUPE)}
 
 
+def _search_paginate(out, pg):
+    """把完整搜索结果按 pg 本地分页：翻页命中缓存即可，不重复并发打源。"""
+    lst = out.get("list") or []
+    size = max(10, min(60, int(_f.get("agg_page") or 20)))
+    total = len(lst)
+    pagecount = max(1, (total + size - 1) // size)
+    try:
+        pg = int(pg or 1)
+    except Exception:
+        pg = 1
+    pg = min(max(1, pg), pagecount)
+    d = dict(out)
+    d.update({"page": pg, "pagecount": pagecount, "limit": str(size),
+              "total": total, "list": lst[(pg - 1) * size: pg * size]})
+    return d
+
+
 def agg_search_page(query):
     keys = agg_search_keys()
     if not keys:
-        return {"code": 0, "msg": "没有可用源", "page": 1, "pagecount": 1,
+        return {"code": 0, "msg": "没有可用源，请到「源检测」页检查", "page": 1, "pagecount": 1,
                 "limit": "20", "total": 0, "list": []}
     lim = int(_f.get("agg_search") or 0)
     # 超时放宽：原来 timeout=4/deadline=4.5 太激进，56 个源并发时（尤其撞上后台预采集占带宽）
@@ -5929,10 +5993,12 @@ def agg_search_page(query):
     out = merge_search(keys[0], query, targets=keys, limit=lim,
                        min_targets=1, cap=300, timeout=8, workers=16, deadline=9)
     if out is None:
-        return {"code": 0, "msg": "搜索失败", "page": 1, "pagecount": 1,
+        return {"code": 0, "msg": "搜索失败，请稍后重试", "page": 1, "pagecount": 1,
                 "limit": "20", "total": 0, "list": []}
-    # 聚合源已经合并好一页，告诉客户端只有一页，避免它再翻 20 页重复打源
-    out.update({"page": 1, "pagecount": 1, "limit": len(out.get("list") or [])})
+    # 分页交给 handle_agg 按 pg 本地切片（缓存整份结果，翻页不再重复打源）
+    # 空结果给机顶盒一个明确 msg，避免只显示空白页让人以为坏了
+    if not out.get("list"):
+        out["msg"] = "没有搜到相关影片，换个关键词试试"
     return out
 
 
@@ -6626,6 +6692,7 @@ class Handler(BaseHTTPRequestHandler):
                                    "titleFilterEnabled": bool(_f.get("titles_on", True)),
                                    "tmdbEnabled": bool(_f.get("tmdb_on", True)),
                                    "searchAllSources": bool(_f.get("search_all", True)),
+                                   "searchMerge": bool(_f.get("search_merge", False)),
                                    "searchLimit": int(_f.get("search_limit") or 0),
                                    "pinyinSearchOn": bool(_f.get("pinyin_on", True)),
                                    "pinyinAliases": list(_f.get("pinyin_aliases") or []),
@@ -7410,14 +7477,21 @@ class Handler(BaseHTTPRequestHandler):
             with _search_lock:
                 hit = _search_cache.get(ck)
             if hit and time.time() - hit[0] < SEARCH_TTL:
-                return self._send(200, hit[1])
+                # 缓存的是整份结果 body：按客户端 pg 本地分页，翻页不再并发打源
+                try:
+                    cached = json.loads(hit[1])
+                    return self._send(200, json.dumps(
+                        _search_paginate(cached, pg), ensure_ascii=False).encode())
+                except Exception:
+                    pass
             out = agg_search_page("ac=videolist&wd=" + urllib.parse.quote(wd))
             body = json.dumps(out, ensure_ascii=False).encode()
             with _search_lock:
                 if len(_search_cache) > 200:
                     _search_cache.clear()
                 _search_cache[ck] = (time.time(), body)
-            return self._send(200, body)
+            return self._send(200, json.dumps(
+                _search_paginate(out, pg), ensure_ascii=False).encode())
         # 分类表：TVBox 拉分类栏用（按「分类管理」的显隐与排序输出）
         if ac in ("list", "class"):
             agg_build()

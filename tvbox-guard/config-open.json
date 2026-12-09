@@ -214,6 +214,7 @@
   "lexiconSkipRisky": true,
   "lexiconExclude": [],
   "searchAllSources": true,
+  "searchMerge": false,
   "searchLimit": 0,
   "pinyinSearchOn": true,
   "pinyinAliases": [],
@@ -333,6 +334,7 @@
     "WCBA"
   ],
   "aggCatKnown": [
+    "AI动漫",
     "CBA",
     "LPL",
     "NBA",
@@ -356,8 +358,10 @@
     "大陆综艺",
     "奇幻片",
     "家庭片",
+    "家庭篇",
     "德甲",
     "恐怖片",
+    "悬疑烧脑",
     "悬疑片",
     "惊悚片",
     "意甲",
@@ -390,6 +394,7 @@
     "短片",
     "科幻片",
     "穿越年代",
+    "穿越现代",
     "篮球",
     "纪录片",
     "综艺",
@@ -401,6 +406,7 @@
     "言情总裁",
     "足球",
     "都市脑洞",
+    "重生民国",
     "韩剧",
     "韩国剧",
     "香港剧"
@@ -443,7 +449,7 @@
   "sourceHealthRecover": 3,
   "sourceHealthTimeout": 10,
   "sourceAutoSortEnabled": true,
-  "sourceAutoSortMode": "recent",
+  "sourceAutoSortMode": "avg",
   "sourceAutoSortMinProbes": 2,
   "sourceAutoSortScope": "all",
   "sourceAutoSortFailLast": true

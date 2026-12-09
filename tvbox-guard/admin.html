@@ -272,7 +272,7 @@ td .op.warn:hover{background:#3a2226;color:#ff8c8c}
     <button data-p="cache">缓存管理</button>
     <button data-p="logo">LOGO 设置</button>
   </nav>
-  <div class="sidefoot">端口 <b id="ftPort">—</b> · <span id="ftName">局域网管理</span><br><span id="version">v2.33</span></div>
+  <div class="sidefoot">端口 <b id="ftPort">—</b> · <span id="ftName">局域网管理</span><br><span id="version">v2.34</span></div>
 </aside>
 
 <main>
@@ -393,6 +393,10 @@ td .op.warn:hover{background:#3a2226;color:#ff8c8c}
       <div class="field">
         <div><div class="t">搜索全部源</div><div class="d">开启后，<b>主源</b>的搜索会同时查其它启用源并把结果合并进同一个列表（不管该源有没有下发）；关闭则主源只返回自己的结果。与下面的「额外聚合源数量」配合使用</div></div>
         <div class="ctl"><label class="switch"><input type="checkbox" id="searchAll" onchange="onSearchUI()"><i></i></label></div>
+      </div>
+      <div class="field">
+        <div><div class="t">同剧多源合并为一条</div><div class="d">关闭（默认）：同一部剧每个源单独一条，结果里标出<b>来源名 + 更新集数</b>（如「🎬某源 · 更新至31集」），你能直接挑更新最全的源，不会被合并逻辑挤掉。开启：同剧多源拼成一条多线路（旧行为）。<b>此开关只影响搜索结果</b>，详情页/分类页的「优质线路」合并不受影响</div></div>
+        <div class="ctl"><label class="switch"><input type="checkbox" id="searchMerge" onchange="onSearchUI()"><i></i></label></div>
       </div>
       <div class="field">
         <div><div class="t">额外聚合源数量</div><div class="d" id="searchHint">—</div></div>
@@ -1395,7 +1399,7 @@ async function loadStatus(){
   }
   $('s-img').textContent=(st.imgMB??0);
   ADULT=!!st.adultMode; applyAdultMode();
-  if($('version')) $('version').textContent=(INST&&INST.version)||st.version||'v2.33';
+  if($('version')) $('version').textContent=(INST&&INST.version)||st.version||'v2.34';
   $('pillText').textContent='运行中 · '+(st.sourcesEnabled??st.sources)+'/'+st.sources+' 源启用';
   const off=[];
   if(st.filterOn===false) off.push('屏蔽已关闭');
@@ -1541,6 +1545,7 @@ async function loadSearchPage(){
     if(j){
       if($('pinyinOn')) $('pinyinOn').checked=(j.pinyinSearchOn!==false);
       if($('searchAll')) $('searchAll').checked=(j.searchAllSources!==false);
+      if($('searchMerge')) $('searchMerge').checked=(j.searchMerge===true);
       if($('searchLimit')) $('searchLimit').value=String(j.searchLimit||0);
       PINYIN_ALIASES=Array.isArray(j.pinyinAliases)?j.pinyinAliases.map(a=>({
         alias:String(a.alias||''),word:String(a.word||''),note:String(a.note||'')})):[];
@@ -2305,6 +2310,7 @@ function onSearchUI(){
 async function saveSearch(){
   const j=await api('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({searchAllSources:$('searchAll')?$('searchAll').checked:true,
+      searchMerge:$('searchMerge')?$('searchMerge').checked:false,
       searchLimit:+($('searchLimit')?.value)||0,
       pinyinSearchOn:$('pinyinOn')?$('pinyinOn').checked:true,
       pinyinAliases:PINYIN_ALIASES})});
