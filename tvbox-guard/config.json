@@ -120,13 +120,7 @@
   ],
   "placeholderPattern": "^(分类|子类)\\s*\\d*$",
   "customSources": [],
-  "disabledSources": [
-    "p2100.net",
-    "api.wwzy.tv",
-    "mtzy.me",
-    "wolongzyw.com",
-    "dbzy.tv"
-  ],
+  "disabledSources": [],
   "sourceOrder": [
     "zuida.xyz",
     "yhzy.cc",
@@ -219,6 +213,13 @@
   "lexiconIntervalHours": 168,
   "lexiconSkipRisky": true,
   "lexiconExclude": [],
+  "lexSources": [
+    "porn",
+    "ptype",
+    "viol",
+    "gun"
+  ],
+  "allowWords": [],
   "searchAllSources": true,
   "searchMerge": false,
   "searchLimit": 0,
@@ -362,6 +363,7 @@
     "网球"
   ],
   "aggCatKnown": [
+    "AI动漫",
     "CBA",
     "LPL",
     "NBA",
@@ -390,6 +392,7 @@
     "年代穿越",
     "德甲",
     "恐怖片",
+    "悬疑烧脑",
     "悬疑片",
     "惊悚片",
     "意甲",
@@ -423,6 +426,7 @@
     "短片",
     "科幻片",
     "穿越年代",
+    "穿越现代",
     "篮球",
     "纪录片",
     "综艺",
@@ -434,6 +438,7 @@
     "言情总裁",
     "足球",
     "都市脑洞",
+    "重生民国",
     "韩剧",
     "韩国剧",
     "香港剧"
